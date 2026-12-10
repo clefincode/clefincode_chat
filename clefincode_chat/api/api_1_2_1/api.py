@@ -4390,8 +4390,8 @@ def send_telegram_message(chat_id, message, message_type="text", attachment_url=
     try:
         # Get the bot access token
         access_token = get_decrypted_password(
-            "ClefinCode Telegram Integration",
-            "ClefinCode Telegram Integration",
+            "ClefinCode Telegram Integration Bot",
+            frappe.db.get_value("ClefinCode Telegram Integration Bot", {}, "name"),
             "access_token"
         )
         
@@ -4418,8 +4418,7 @@ def send_telegram_message(chat_id, message, message_type="text", attachment_url=
         if message_type == "text":
             payload = {
                 "chat_id": chat_id,
-                "text": message,
-                "parse_mode": "Markdown"
+                "text": message
             }
             endpoint = f"{api_base}/sendMessage"
 

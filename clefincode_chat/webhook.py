@@ -1559,7 +1559,7 @@ def create_telegram_direct_channel(chat_profile, receiver_user_email, telegram_p
         file_name = document["file_name"]  
         message_type = "document"
     
-    file_url = download_telegram_media(integration_doc.name,file_id , mime_type , message_type, file_name) 
+    file_url = download_telegram_media(telegram_profile_doc.telegram_profile_id,file_id , mime_type , message_type, file_name) 
     content = handle_attachment(file_url[0], file_name, message_type)
     
     return create_channel(

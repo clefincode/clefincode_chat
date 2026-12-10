@@ -6439,7 +6439,7 @@ def send_telegram_message(chat_id, message, message_type="text", attachment_url=
             frappe.throw("Telegram integration is missing.")
 
         access_token = get_decrypted_password(
-            "ClefinCode Telegram Integration",
+            "ClefinCode Telegram Integration Bot",
             integration_name,
             "access_token"
         )
@@ -6464,8 +6464,7 @@ def send_telegram_message(chat_id, message, message_type="text", attachment_url=
         if message_type == "text":
             payload = {
                 "chat_id": chat_id,
-                "text": message,
-                "parse_mode": "Markdown"
+                "text": message
             }
             endpoint = f"{api_base}/sendMessage"
 
