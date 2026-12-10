@@ -256,7 +256,8 @@ def build_recipients_list(chat_profile, whatsapp_profile_doc, sender_number):
 
     responder_user = choose_user_to_respond("ClefinCode WhatsApp Profile", whatsapp_profile_doc.name)
     if not responder_user:
-        return
+        frappe.log_error(title="No responder available", message="No responder available to create the support channel")
+        return [], None
     
     recipients_list.append(build_whatsapp_recipient_gateway(chat_profile, whatsapp_profile_doc, sender_number))        
 
@@ -747,7 +748,8 @@ def build_instagram_recipients_list(chat_profile, instagram_profile_doc, sender_
 
     responder_user = choose_user_to_respond("ClefinCode Instagram Profile", instagram_profile_doc.name)
     if not responder_user:
-        return
+        frappe.log_error(title="No responder available", message="No responder available to create the support channel")
+        return [], None
     
     recipients_list.append(build_instagram_recipient_gateway(chat_profile, instagram_profile_doc, sender_id))        
 
@@ -1105,7 +1107,8 @@ def build_messenger_recipients_list(chat_profile, messenger_profile_doc, sender_
 
     responder_user = choose_user_to_respond("ClefinCode Facebook Messenger Profile", messenger_profile_doc.name)
     if not responder_user:
-        return
+        frappe.log_error(title="No responder available", message="No responder available to create the support channel")
+        return [], None
     
     recipients_list.append(build_messenger_recipient_gateway(chat_profile, messenger_profile_doc, sender_id))        
 
@@ -1468,7 +1471,8 @@ def build_telegram_recipients_list(chat_profile, telegram_profile_doc, sender_id
 
     responder_user = choose_user_to_respond("ClefinCode Telegram Profile", telegram_profile_doc.name)
     if not responder_user:
-        return
+        frappe.log_error(title="No responder available", message="No responder available to create the support channel")
+        return [], None
     
     recipients_list.append(build_telegram_recipient_gateway(chat_profile, telegram_profile_doc, sender_id))        
 
