@@ -478,7 +478,7 @@ def resend_pending_messages(chat_channel, pending_messages_list, platform_gatewa
         if message_doc.file_id:
             attachment = frappe.db.get_value("File" , message_doc.file_id, "file_url")
 
-        process_whatsapp_message(platform_gateway, sender_number, message_doc.sender_email, channel_doc, channel_doc.last_responder_user, message_doc, message_doc.file_type, attachment, message_doc.content, message_doc.is_voice_clip, message_doc.is_screenshot)
+        process_whatsapp_message(platform_gateway, sender_number, message_doc.sender_email, channel_doc, channel_doc.last_responder_user, message_doc, message_doc.file_type, attachment, message_doc.content, message_doc.is_voice_clip, message_doc.is_screenshot, {})
 
 def get_last_message_sent(channel):
     results = frappe.db.sql(f"""
