@@ -32,6 +32,9 @@ def handle():
         log_webhook(form_dict)        
 
         messages = extract_messages(form_dict)
+        if not messages:
+            return
+
         reply_to_message_name=None
         context=messages[0].get("context")
         if context:
@@ -43,9 +46,6 @@ def handle():
                 "name"
             )
 
-        if not messages:
-            return
-        
         error = messages[0].get("errors")
         if error and error[0].get("message") == "Re-engagement message":
             receiver_number = get_receiver_number(form_dict)
@@ -80,6 +80,10 @@ def handle():
             send_message_confirm_template(receiver_number, sender_number, channel, message_template)
             return
         
+        # delivery status updates carry no sender: nothing to store
+        if "from" not in messages[0]:
+            return
+
         message_type = messages[0]["type"] if "type" in messages[0] else None
         media_url , mime_type, file_url = None , None, None           
         
