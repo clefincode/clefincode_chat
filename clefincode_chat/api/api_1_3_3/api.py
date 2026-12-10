@@ -4962,6 +4962,7 @@ def send_instagram_message(new_message_doc, sender, receiver, message, message_t
         else:
             content = f'<div class="handle-error-whatsapp" data-template="handle_error_whatsapp"><p style="color:#0089FF">Instagram does not support message type: {message_type}</p></div>'
             send(content = content, user = sender, room = channel_doc.name, email = email, message_type = "information", message_template_type = "Send Confirmation")
+            return
 
         # Send the request
         response = requests.post(endpoint, json=payload, headers=headers)
@@ -5243,6 +5244,7 @@ def send_messenger_message(new_message_doc, sender, receiver, message, message_t
         else:
             content = f'<div class="handle-error-whatsapp" data-template="handle_error_whatsapp"><p style="color:#0089FF">Messenger does not support message type: {message_type}</p></div>'
             send(content = content, user = sender, room = channel_doc.name, email = email, message_type = "information", message_template_type = "Send Confirmation")
+            return
             
             
         # Send the request
