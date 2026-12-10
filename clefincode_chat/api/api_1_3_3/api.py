@@ -1075,7 +1075,6 @@ def send(content, user, room , email, send_date = None , is_first_message = 0,is
                 "is_document": 1 if file_type == 'document' else 0,
                 "file_type": "text" if file_type == "application" else file_type,
                 "is_link" : is_link if is_link else 0,
-                "is_med ia" : is_media if is_media else 0,            
                 "is_document" : is_document if is_document else 0,
                 "is_voice_clip" : is_voice_clip if is_voice_clip else 0,
                 "is_mention": is_mention(content),
@@ -7478,7 +7477,7 @@ def delete_chat_message(message_name, user_email):
         time_diff = (current_time - creation_time).total_seconds()
 
         if time_diff > (max_delete_time * 60):
-            frappe.throw("Editing time has expired for this message.")
+            frappe.throw("Deleting time has expired for this message.")
        
     new_message = frappe.get_doc(
             {
