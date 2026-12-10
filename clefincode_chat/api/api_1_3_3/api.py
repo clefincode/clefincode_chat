@@ -5835,7 +5835,8 @@ def send_whatsapp_message_from_template(new_message, to_number, whatsapp_profile
 
     variables = {}
     body_preview = ""
-    override_variables = {}
+    if override_variables is None:
+        override_variables = {}
 
     if isinstance(override_variables , str):
         try:
