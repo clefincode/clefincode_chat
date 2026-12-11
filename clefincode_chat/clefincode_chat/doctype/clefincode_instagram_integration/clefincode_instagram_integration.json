@@ -9,6 +9,8 @@
  "field_order": [
   "base_url",
   "access_token",
+  "token_refreshed_on",
+  "token_expires_on",
   "webhook_verify_token"
  ],
  "fields": [
@@ -23,6 +25,19 @@
    "fieldtype": "Password",
    "label": "Access Token",
    "length": 250
+  },
+  {
+   "description": "Set by the daily refresh. Instagram access tokens last 60 days.",
+   "fieldname": "token_refreshed_on",
+   "fieldtype": "Datetime",
+   "label": "Token Refreshed On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "token_expires_on",
+   "fieldtype": "Datetime",
+   "label": "Token Expires On",
+   "read_only": 1
   },
   {
    "description": "A unique token to verify the identity of incoming webhook requests, ensuring security.",
