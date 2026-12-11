@@ -197,6 +197,9 @@ scheduler_events = {
 #	"daily": [
 #		"clefincode_chat.tasks.daily"
 #	],
+    "daily": [
+		"clefincode_chat.utils.instagram_token.refresh_instagram_token"
+	],
     "hourly": [
 		"clefincode_chat.utils.utils.check_twilio_template_status"
 	]
