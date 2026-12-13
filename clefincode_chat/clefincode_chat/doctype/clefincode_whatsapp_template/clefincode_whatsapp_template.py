@@ -8,6 +8,7 @@ import requests
 from requests.auth import HTTPBasicAuth
 import json
 from clefincode_chat.utils.utils import get_access_token, get_auth_token_twillio
+from clefincode_chat.utils.meta_template import build_create_components
 
 
 
@@ -104,25 +105,7 @@ class ClefinCodeWhatsAppTemplate(Document):
                     "name": self.meta_template_name,
                     "category": self.category,
                     "language": self.template_language,
-                    "components": [
-                        {
-                            "type": "BODY",
-                            "text": BeautifulSoup(self.body or "", "html.parser").get_text()
-                        },
-                        {
-                            "type": "BUTTONS",
-                            "buttons": [
-                                {
-                                    "type": "QUICK_REPLY",
-                                    "text": "Yes"
-                                },
-                                {
-                                    "type": "QUICK_REPLY",
-                                    "text": "No"
-                                }
-                            ]
-                        }
-                    ]
+                    "components": build_create_components(self)
                 }
 
                 response = requests.post(endpoint, json=data, headers=headers)
