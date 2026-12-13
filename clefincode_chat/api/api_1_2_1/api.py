@@ -19,7 +19,7 @@ from passlib.context import CryptContext
 from frappe import __version__ as frappe_version
 import requests
 from clefincode_chat.utils.fcm_notifications import send_notification_via_firebase 
-from clefincode_chat.utils.utils import  get_access_token, get_access_token_instagram,get_access_token_messenger, check_template_status
+from clefincode_chat.utils.utils import  get_access_token, get_access_token_instagram,get_access_token_messenger, check_template_status, get_meta_send_error_content
 import subprocess
 from dateutil import parser
 import urllib.parse
@@ -4016,6 +4016,7 @@ def send_instagram_message(new_message_doc, sender, receiver, message, message_t
         else:
             content = f'<div class="handle-error-whatsapp" data-template="handle_error_whatsapp"><p style="color:#0089FF">Instagram does not support message type: {message_type}</p></div>'
             send(content = content, user = sender, room = channel_doc.name, email = email, message_type = "information", message_template_type = "Send Confirmation")
+            return
 
         # Send the request
         response = requests.post(endpoint, json=payload, headers=headers)
@@ -4028,7 +4029,7 @@ def send_instagram_message(new_message_doc, sender, receiver, message, message_t
             if was_private:
                 reset_file_to_private(media_url)
         else:
-            content = '<div class="handle-error-whatsapp" data-template="handle_error_whatsapp"><p style="color:#0089FF">You can no longer send a message to this receiver because 24 hours have passed since their last message. Please wait for the receiver to send you a new message to reopen the conversation window.</p></div>'
+            content = get_meta_send_error_content(response)
             send(content = content, user = sender, room = channel_doc.name, email = email, message_type = "information", message_template_type = "Send Confirmation")                
             frappe.log_error("Failed to send Instagram message", response.text)
 
@@ -4266,6 +4267,7 @@ def send_messenger_message(new_message_doc, sender, receiver, message, message_t
         else:
             content = f'<div class="handle-error-whatsapp" data-template="handle_error_whatsapp"><p style="color:#0089FF">Messenger does not support message type: {message_type}</p></div>'
             send(content = content, user = sender, room = channel_doc.name, email = email, message_type = "information", message_template_type = "Send Confirmation")
+            return
             
             
         # Send the request
@@ -4280,7 +4282,7 @@ def send_messenger_message(new_message_doc, sender, receiver, message, message_t
             if was_private:
                 reset_file_to_private(media_url)
         else:
-            content = '<div class="handle-error-whatsapp" data-template="handle_error_whatsapp"><p style="color:#0089FF">You can no longer send a message to this receiver because 24 hours have passed since their last message. Please wait for the receiver to send you a new message to reopen the conversation window.</p></div>'
+            content = get_meta_send_error_content(response)
             send(content = content, user = sender, room = channel_doc.name, email = email, message_type = "information", message_template_type = "Send Confirmation")
             frappe.log_error("Failed to send Messenger message", response.text)
 
@@ -4390,8 +4392,8 @@ def send_telegram_message(chat_id, message, message_type="text", attachment_url=
     try:
         # Get the bot access token
         access_token = get_decrypted_password(
-            "ClefinCode Telegram Integration",
-            "ClefinCode Telegram Integration",
+            "ClefinCode Telegram Integration Bot",
+            frappe.db.get_value("ClefinCode Telegram Integration Bot", {}, "name"),
             "access_token"
         )
         
@@ -4418,8 +4420,7 @@ def send_telegram_message(chat_id, message, message_type="text", attachment_url=
         if message_type == "text":
             payload = {
                 "chat_id": chat_id,
-                "text": message,
-                "parse_mode": "Markdown"
+                "text": message
             }
             endpoint = f"{api_base}/sendMessage"
 

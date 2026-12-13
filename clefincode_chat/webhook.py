@@ -32,6 +32,9 @@ def handle():
         log_webhook(form_dict)        
 
         messages = extract_messages(form_dict)
+        if not messages:
+            return
+
         reply_to_message_name=None
         context=messages[0].get("context")
         if context:
@@ -43,9 +46,6 @@ def handle():
                 "name"
             )
 
-        if not messages:
-            return
-        
         error = messages[0].get("errors")
         if error and error[0].get("message") == "Re-engagement message":
             receiver_number = get_receiver_number(form_dict)
@@ -80,6 +80,10 @@ def handle():
             send_message_confirm_template(receiver_number, sender_number, channel, message_template)
             return
         
+        # delivery status updates carry no sender: nothing to store
+        if "from" not in messages[0]:
+            return
+
         message_type = messages[0]["type"] if "type" in messages[0] else None
         media_url , mime_type, file_url = None , None, None           
         
@@ -256,7 +260,8 @@ def build_recipients_list(chat_profile, whatsapp_profile_doc, sender_number):
 
     responder_user = choose_user_to_respond("ClefinCode WhatsApp Profile", whatsapp_profile_doc.name)
     if not responder_user:
-        return
+        frappe.log_error(title="No responder available", message="No responder available to create the support channel")
+        return [], None
     
     recipients_list.append(build_whatsapp_recipient_gateway(chat_profile, whatsapp_profile_doc, sender_number))        
 
@@ -478,7 +483,7 @@ def resend_pending_messages(chat_channel, pending_messages_list, platform_gatewa
         if message_doc.file_id:
             attachment = frappe.db.get_value("File" , message_doc.file_id, "file_url")
 
-        process_whatsapp_message(platform_gateway, sender_number, message_doc.sender_email, channel_doc, channel_doc.last_responder_user, message_doc, message_doc.file_type, attachment, message_doc.content, message_doc.is_voice_clip, message_doc.is_screenshot)
+        process_whatsapp_message(platform_gateway, sender_number, message_doc.sender_email, channel_doc, channel_doc.last_responder_user, message_doc, message_doc.file_type, attachment, message_doc.content, message_doc.is_voice_clip, message_doc.is_screenshot, {})
 
 def get_last_message_sent(channel):
     results = frappe.db.sql(f"""
@@ -747,7 +752,8 @@ def build_instagram_recipients_list(chat_profile, instagram_profile_doc, sender_
 
     responder_user = choose_user_to_respond("ClefinCode Instagram Profile", instagram_profile_doc.name)
     if not responder_user:
-        return
+        frappe.log_error(title="No responder available", message="No responder available to create the support channel")
+        return [], None
     
     recipients_list.append(build_instagram_recipient_gateway(chat_profile, instagram_profile_doc, sender_id))        
 
@@ -1105,7 +1111,8 @@ def build_messenger_recipients_list(chat_profile, messenger_profile_doc, sender_
 
     responder_user = choose_user_to_respond("ClefinCode Facebook Messenger Profile", messenger_profile_doc.name)
     if not responder_user:
-        return
+        frappe.log_error(title="No responder available", message="No responder available to create the support channel")
+        return [], None
     
     recipients_list.append(build_messenger_recipient_gateway(chat_profile, messenger_profile_doc, sender_id))        
 
@@ -1468,7 +1475,8 @@ def build_telegram_recipients_list(chat_profile, telegram_profile_doc, sender_id
 
     responder_user = choose_user_to_respond("ClefinCode Telegram Profile", telegram_profile_doc.name)
     if not responder_user:
-        return
+        frappe.log_error(title="No responder available", message="No responder available to create the support channel")
+        return [], None
     
     recipients_list.append(build_telegram_recipient_gateway(chat_profile, telegram_profile_doc, sender_id))        
 
@@ -1559,7 +1567,7 @@ def create_telegram_direct_channel(chat_profile, receiver_user_email, telegram_p
         file_name = document["file_name"]  
         message_type = "document"
     
-    file_url = download_telegram_media(integration_doc.name,file_id , mime_type , message_type, file_name) 
+    file_url = download_telegram_media(telegram_profile_doc.telegram_profile_id,file_id , mime_type , message_type, file_name) 
     content = handle_attachment(file_url[0], file_name, message_type)
     
     return create_channel(
