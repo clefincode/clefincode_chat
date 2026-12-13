@@ -29,9 +29,36 @@ def handle():
 
     try:
         form_dict = frappe.local.form_dict
-        log_webhook(form_dict)        
+        log_webhook(form_dict)
+        # one request can carry several entries and changes, each one has its own field
+        entries = form_dict.get("entry")
+        for entry in entries if isinstance(entries, list) else []:
+            changes = entry.get("changes") if isinstance(entry, dict) else None
+            for change in changes if isinstance(changes, list) else []:
+                if isinstance(change, dict):
+                    handle_change(change)
+    except Exception as e:
+        frappe.log_error(title = "Error when handling webhook" , message =traceback.format_exc())
 
+def handle_change(change):
+    """Run the handler that matches the field of one webhook change."""
+    field = change.get("field")
+    value = change.get("value") or {}
+    if field == "smb_message_echoes":
+        handle_message_echoes(value)
+    elif field in ("history", "smb_app_state_sync"):
+        # coexistence sync data, already saved in the Webhook Log
+        return
+    else:
+        handle_messages({"entry": [{"changes": [change]}]})
+
+def handle_messages(form_dict):
+    """Handle the messages and the statuses sent by the customers (field "messages")."""
+    try:
         messages = extract_messages(form_dict)
+        if not messages:
+            return
+
         reply_to_message_name=None
         context=messages[0].get("context")
         if context:
@@ -43,9 +70,6 @@ def handle():
                 "name"
             )
 
-        if not messages:
-            return
-        
         error = messages[0].get("errors")
         if error and error[0].get("message") == "Re-engagement message":
             receiver_number = get_receiver_number(form_dict)
@@ -168,6 +192,67 @@ def handle_attachment(file_url, file_name, message_type):
         return f"""<a href="{file_url}" target="_blank" style="color: #027eb5;">{file_name}</a>"""
 
 
+# ==========================================================================================
+def handle_message_echoes(value):
+    """Save the messages typed in the WhatsApp Business app (Coexistence) in the chat.
+
+    Meta sends them in the field "smb_message_echoes". They were already delivered to the
+    customer, so they are saved with skip_outbound and never sent again."""
+    business_number = (value.get("metadata") or {}).get("display_phone_number")
+    if not (isinstance(business_number, str) and business_number.isdigit()) or not validate_receiver_profile(business_number):
+        return
+
+    for echo in value.get("message_echoes") or []:
+        try:
+            save_message_echo(business_number, echo)
+        except Exception:
+            frappe.log_error(title="Error when handling WhatsApp message echo", message=traceback.format_exc())
+# ==========================================================================================
+def save_message_echo(business_number, echo):
+    customer_number, message_id, message_type = echo.get("to"), echo.get("id"), echo.get("type")
+    if not (isinstance(customer_number, str) and customer_number.isdigit() and message_id) or customer_number == business_number:
+        return
+    if frappe.db.exists("ClefinCode Chat Message", {"whatsapp_message_id": message_id}):
+        return
+
+    media_args = {}
+    if message_type == "text":
+        content = format_html_string(frappe.utils.escape_html(echo["text"]["body"]))
+    elif message_type in ["image", "sticker", "video", "audio", "document"]:
+        media = echo[message_type]
+        media_url, mime_type = retrieve_media_url(media["id"])
+        file_url = download_media(media_url, mime_type, message_type)
+        content = handle_attachment(file_url[0], media.get("filename", ""), message_type)
+        if media.get("caption"):
+            content += format_html_string(frappe.utils.escape_html(media["caption"]))
+        media_args = {"attachment": file_url[0], "file_id": file_url[2],
+                      "is_media": int(message_type in ["image", "sticker", "video"]),
+                      "is_document": int(message_type == "document"), "is_voice_clip": int(message_type == "audio")}
+    else:
+        frappe.log_error(title="WhatsApp message echo not supported", message=f"Message type: {message_type}")
+        return
+
+    # the customer gets a chat (and a contact) when the first message was typed on the phone
+    chat_profile = get_or_create_chat_profile(customer_number, customer_number)
+    whatsapp_profile_doc = frappe.get_doc("ClefinCode WhatsApp Profile", business_number)
+    stub_messages = [{"type": "text", "text": {"body": ""}}]
+    chat_channel, pending_messages, customer_number = handle_chat_channel(customer_number, business_number, chat_profile, whatsapp_profile_doc, stub_messages)
+    sender_email = get_echo_sender_email(whatsapp_profile_doc, chat_channel)
+    last_sub_channel = get_last_active_sub_channel(chat_channel)["results"][0]["last_active_sub_channel"]
+
+    send(content=content, user=get_profile_full_name(sender_email) + " (WhatsApp app)", room=chat_channel, email=sender_email,
+         sub_channel=last_sub_channel, whatsapp_message_id=message_id, skip_outbound=1, **media_args)
+# ==========================================================================================
+def get_echo_sender_email(whatsapp_profile_doc, chat_channel):
+    """The user an echo is shown as sent by: the owner of a personal number, else the last responder of the chat."""
+    if whatsapp_profile_doc.type != "Support" and whatsapp_profile_doc.user:
+        return whatsapp_profile_doc.user
+    last_responder = frappe.db.get_value("ClefinCode Chat Channel", chat_channel, "last_responder_user")
+    email = get_email_from_chat_profile(last_responder) if last_responder else None
+    if email:
+        return email
+    members = frappe.db.get_all("ClefinCode Chat Channel User", {"parent": chat_channel, "platform": "Chat", "is_removed": 0}, "user", order_by="idx")
+    return members[0].user
 def log_webhook(form_dict):
     frappe.get_doc({
         "doctype": "ClefinCode Webhook Log",
