@@ -24,6 +24,7 @@ from passlib.context import CryptContext
 from frappe import __version__ as frappe_version
 import requests
 from clefincode_chat.utils.fcm_notifications import send_notification_via_firebase ,send_notification_log_via_firebase
+from clefincode_chat.utils.meta_template import build_send_components
 from clefincode_chat.utils.utils import  get_access_token, get_access_token_instagram,get_access_token_messenger, check_template_status, get_auth_token_twillio
 import subprocess
 from dateutil import parser
@@ -4681,7 +4682,7 @@ def process_whatsapp_message(platform_gateway, whatsapp_customer_number , email,
                 docname = messages[1].strip()
                 
             #send_message_confirm_template(platform_gateway, whatsapp_customer_number, new_message.chat_channel, template_name)
-            send_whatsapp_template_meta(template_name, whatsapp_customer_number)
+            send_whatsapp_template_meta(template_name, whatsapp_customer_number, override_variables)
             
         else:
             # if reply_preview_message:
@@ -7207,93 +7208,13 @@ def send_whatsapp_template_meta(template_name, recipient, params=None):
     }
    
     
-    body_params = []
-    if params:
-        for p in params:
-            body_params.append({"type": "text", "text": str(p)})
+    if isinstance(params, str):
+        params = json.loads(params)
 
-    
-    components = []
-  
-    # === 1. Header ===
-    if template.header_type and template.header_type != "None":
-        header_component = {"type": "header", "parameters": []}
-
-        if template.header_type == "Text" and template.header:
-            header_component["parameters"].append({"type": "text", "text": template.header})
-
-        elif template.header_type in ["Image", "Video", "Document"] and template.header_attachment:
-            
-            media_id = upload_media_to_meta(
-                PHONE_NUMBER_ID,
-                ACCESS_TOKEN,
-                template.header_attachment,
-                template.header_type.lower()
-            )
-            if media_id:
-                header_component["parameters"].append({
-                    "type": template.header_type.lower(),
-                    template.header_type.lower(): {"id": media_id}
-                })
-
-        components.append(header_component)
-   
-    # === 2. Body ===
-    components.append({
-        "type": "body",
-        "parameters": body_params
-    })
-   
-    # === 3. Buttons ===
-    if template.buttons:
-        button_components = {"type": "button", "sub_type": "quick_reply", "parameters": []}
-
-        # Meta API expects each button as a separate "button" component
-        buttons = frappe.get_all(
-            "ClefinCode WhatsApp Template Button",
-            filters={"parent": template.name},
-            fields=["type", "button_text", "url_type", "website_url", "phone_number", "offer_code"]
-        )
-
-        for index, btn in enumerate(buttons):
-            btn_type = btn.get("type")
-            btn_text = btn.get("button_text")
-
-            # Quick Reply (Custom)
-            if btn_type == "Custom" or btn_type == "Complete flow":
-                components.append({
-                    "type": "button",
-                    "sub_type": "quick_reply",
-                    "index": index,
-                    "parameters": [{"type": "payload", "payload": btn_text}]
-                })
-
-            # Visit Website
-            elif btn_type == "Visit website" and btn.get("website_url"):
-                components.append({
-                    "type": "button",
-                    "sub_type": "url",
-                    "index": index,
-                    "parameters": [{"type": "text", "text": btn.get("website_url")}]
-                })
-
-            # Call Phone Number
-            elif btn_type == "Call phone number" and btn.get("phone_number"):
-                components.append({
-                    "type": "button",
-                    "sub_type": "call",
-                    "index": index,
-                    "parameters": [{"type": "text", "text": btn.get("phone_number")}]
-                })
-
-            # Copy Offer Code
-            elif btn_type == "Copy offer code" and btn.get("offer_code"):
-                components.append({
-                    "type": "button",
-                    "sub_type": "copy_code",
-                    "index": index,
-                    "parameters": [{"type": "text", "text": btn.get("offer_code")}]
-                })
+    header_media_id = None
+    if template.header_type in ["Image", "Video", "Document"] and template.header_attachment:
+        header_media_id = upload_media_to_meta(PHONE_NUMBER_ID, ACCESS_TOKEN, template.header_attachment, template.header_type.lower())
+    components = build_send_components(template, params, header_media_id)
 
     # === Final Payload ===
     payload = {
