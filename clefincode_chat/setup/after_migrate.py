@@ -3,8 +3,12 @@ import requests
 
 def after_migrate():
     try:
+        if not frappe.db.get_single_value("ClefinCode Chat Settings", "enable_mobile_notifications"):
+            print("Mobile notifications off: skipping Firebase key request")
+            return
+
         print("Requesting Firebase Server Key ...")
-        response = requests.get("https://clefincode.com/api/method/clefincode_support.api.mobile_notifications.request_firebase_server_key")
+        response = requests.get("https://clefincode.com/api/method/clefincode_support.api.mobile_notifications.request_firebase_server_key", timeout=10)
         
         if response.status_code == 200:
             data = response.json()

@@ -103,11 +103,13 @@ def create_users_profiles():
     frappe.db.commit()       
 # =================================================================================
 def install_ffmpeg():
+    if shutil.which("ffmpeg"):
+        return
     try:
-        subprocess.run(["sudo", "apt", "update", "--fix-missing" , "-y",], check=True)
-        subprocess.run(["sudo", "apt", "install", "ffmpeg", "--fix-missing" , "-y"], check=True)
-    except subprocess.CalledProcessError as e:
+        subprocess.run(["sudo", "-n", "apt-get", "install", "-y", "ffmpeg"], check=True)
+    except (subprocess.CalledProcessError, OSError) as e:
         print(f"An error occurred: {e}")
+        print("Install ffmpeg manually: sudo apt install ffmpeg")
 
 def check_ffmpeg():
     if not shutil.which("ffmpeg"):
