@@ -194,9 +194,9 @@ scheduler_events = {
 	# "all": [
 	# 	"clefincode_chat.utils.utils.check_twilio_template_status"
 	# ],
-#	"daily": [
-#		"clefincode_chat.tasks.daily"
-#	],
+	"daily": [
+		"clefincode_chat.utils.meta_template.sync_meta_template_statuses"
+	],
     "hourly": [
 		"clefincode_chat.utils.utils.check_twilio_template_status"
 	]

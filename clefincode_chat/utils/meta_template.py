@@ -1,8 +1,22 @@
 import re
 
 import frappe
+import requests
 from bs4 import BeautifulSoup
 from frappe import _
+
+from clefincode_chat.utils.utils import get_access_token
+
+GRAPH_URL = "https://graph.facebook.com/v23.0"
+# Meta's statuses -> the options of the Template Status field. Statuses that are not listed leave the template as it is.
+STATUS_MAP = {
+    "APPROVED": "APPROVED",
+    "PENDING": "PENDING",
+    "IN_APPEAL": "PENDING",
+    "REJECTED": "REJECTED",
+    "PAUSED": "REJECTED",
+    "DISABLED": "REJECTED",
+}
 
 # ============================================================================================================
 def get_variable_numbers(text):
@@ -100,3 +114,57 @@ def build_create_components(template):
     if template.buttons:
         components.append({"type": "BUTTONS", "buttons": [get_template_button(b) for b in template.buttons]})
     return components
+# ============================================================================================================
+def fetch_meta_templates(business_account_id):
+    """Return every template of a WhatsApp Business Account, with its id, name, language and status."""
+    url = f"{GRAPH_URL}/{business_account_id}/message_templates"
+    params = {"fields": "id,name,status,language", "limit": 100}
+    headers = {"Authorization": f"Bearer {get_access_token()}"}
+    templates = []
+    while url:
+        response = requests.get(url, headers=headers, params=params, timeout=30)
+        if not response.ok:
+            frappe.throw(_("Meta refused the template list: {0}").format(response.text[:200]))
+        data = response.json()
+        templates += data.get("data") or []
+        url, params = (data.get("paging") or {}).get("next"), None
+    return templates
+# ============================================================================================================
+def sync_account_templates(business_account_id):
+    """Update the status of the templates of one WhatsApp Business Account. Returns how many changed."""
+    meta_templates = fetch_meta_templates(business_account_id)
+    changed = 0
+    for template in frappe.get_all(
+        "ClefinCode WhatsApp Template",
+        filters={"whatsapp_business_account_id": business_account_id, "docstatus": 1},
+        fields=["name", "whatsapp_template_id", "meta_template_name", "template_language", "template_status"],
+    ):
+        match = next((m for m in meta_templates if template.whatsapp_template_id and m.get("id") == template.whatsapp_template_id), None) \
+            or next((m for m in meta_templates if m.get("name") == template.meta_template_name and m.get("language") == template.template_language), None)
+        status = STATUS_MAP.get((match or {}).get("status"))
+        if status and status != template.template_status:
+            frappe.db.set_value("ClefinCode WhatsApp Template", template.name, "template_status", status)
+            changed += 1
+    return changed
+# ============================================================================================================
+def sync_meta_template_statuses():
+    """Daily job: read the approval status of every Meta template from WhatsApp Business Manager."""
+    accounts = frappe.get_all("ClefinCode WhatsApp Template", filters={"docstatus": 1, "whatsapp_business_account_id": ["is", "set"]},
+                              pluck="whatsapp_business_account_id", distinct=True)
+    for account in accounts:
+        try:
+            sync_account_templates(account)
+        except Exception:
+            frappe.log_error(title="WhatsApp template status could not be synced", message=frappe.get_traceback())
+    frappe.db.commit()
+# ============================================================================================================
+@frappe.whitelist()
+def sync_template_status(template):
+    """Button on the template form: refresh the approval status of the templates of its account."""
+    doc = frappe.get_doc("ClefinCode WhatsApp Template", template)
+    doc.check_permission("write")
+    if not doc.whatsapp_business_account_id:
+        frappe.throw(_("This template has no WhatsApp Business Account ID, so it is not a Meta template."))
+    sync_account_templates(doc.whatsapp_business_account_id)
+    frappe.db.commit()
+    return frappe.db.get_value("ClefinCode WhatsApp Template", template, "template_status")
