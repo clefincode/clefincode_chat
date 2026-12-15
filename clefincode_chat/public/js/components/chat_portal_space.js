@@ -623,11 +623,17 @@ async makeReplySnippet(replyMsgName, maxLen = 80) {
     this.setup_socket();
   }
   setup_header() {
+  const configuredTitle = erpnext_chat_app.res.chat_support_title;
+  const chatSupportTitle =
+    configuredTitle && configuredTitle !== "null"
+      ? configuredTitle
+      : __("Support");
+
   const header_html = `
     <div class='chat-header'>
         <div class='chat-profile-info'>
             <div class='chat-profile-name'>
-              ${erpnext_chat_app.res.chat_support_title}
+              ${chatSupportTitle}
               <div class='online-circle' style="background:#28a745"></div>
             </div>
         </div>    
@@ -658,6 +664,12 @@ async makeReplySnippet(replyMsgName, maxLen = 80) {
     );
     this.$chatbot_space.append(this.$chatbot_container);
     if (this.profile.is_verified == 0) {
+      const configuredWelcomeMessage = erpnext_chat_app.res.welcome_message;
+      const welcomeMessage =
+        configuredWelcomeMessage && configuredWelcomeMessage !== "null"
+          ? configuredWelcomeMessage
+          : __("How can we help you?");
+
       const date_line = `
         <div class='date-line'>
             <div class="for_line">
@@ -671,7 +683,7 @@ async makeReplySnippet(replyMsgName, maxLen = 80) {
       this.$chatbot_container.append(date_line);
       const init_message = `
           <div class="sender-message">
-            <div class="message-bubble">${erpnext_chat_app.res.welcome_message}</div>            
+            <div class="message-bubble">${welcomeMessage}</div>
           </div>
           `;
       this.$chatbot_container.append(init_message);

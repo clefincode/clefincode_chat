@@ -47,10 +47,11 @@ from frappe.utils.password import check_password, update_password
 from frappe.sessions import clear_sessions
 from frappe.desk.search import validate_and_sanitize_search_inputs
 from packaging import version
+from clefincode_chat.utils.flow_compat import flow_supported
 
 from .ai_agent import (call_ai_service, summarize_channel_if_needed, strip_html,
                        linkify_and_detect, log_ai_event, _validate_chat_scope,
-                       _validate_sub_channel_scope)
+                       _validate_sub_channel_scope, _scope_messages)
 
 
 TOPIC_COLOR_PALETTE = [
@@ -365,12 +366,13 @@ def get_platform_for_chat(user_profile):
 # ==========================================================================================
 @frappe.whitelist(allow_guest=True)
 def get_settings(token):
+    user_type = get_user_type()
     
     config = {
         'socketio_port': frappe.conf.socketio_port,
         'user_email': frappe.session.user,
-        'is_admin': True if 'user_type' in frappe.session.data else False,
-        'user_type': get_user_type(),
+        'is_admin': user_type == 'system_user',
+        'user_type': user_type,
         'is_limited_user': False,
     }
     config = {**config, **get_chat_settings()}
@@ -387,6 +389,15 @@ def get_settings(token):
     elif config['user_type'] == "website_user":
         config['user'] = frappe.db.get_value('User', config['user_email'], 'full_name')
         config['time_zone'] = frappe.db.get_value('User', config['user_email'], 'time_zone')
+
+        # Website portal conversations are created with a guest profile token.
+        # Restore that conversation when the browser reloads the chat widget.
+        profile_details = validate_token(token) if token else None
+        if profile_details and profile_details.get('channel'):
+            config['channel'] = profile_details['channel']
+            config['is_verified'] = True
+        else:
+            config['is_verified'] = False
 
     elif config['user_type'] == "system_user":
         if is_limited_user(config['user_email']):
@@ -500,13 +511,12 @@ def is_limited_user(user):
     return any(role in user_roles for role in limited_roles)
 # ==========================================================================================
 def get_user_type():
-    if frappe.session.user == "Guest":
+    user = frappe.session.user
+    if user == "Guest":
         return "guest"
-    else:
-        if frappe.session.data.user_type == "Website User":
-            return "website_user"
-        else:
-            return "system_user"
+
+    user_type = frappe.db.get_value("User", user, "user_type")
+    return "system_user" if user_type == "System User" else "website_user"
 # ==========================================================================================
 def validate_token(token):
     profile_details = None
@@ -672,15 +682,59 @@ def create_group(selected_contacts_list , user , creation_date = None):
 
     return {"results" : [{"room" : room_doc.name  , "room_name" : room_doc.get_group_name()}]}
 # ==========================================================================================
+def _flow_bot_membership_fields(profile_id, joined_at=None):
+    """Return ownership metadata only for a real Flow-backed AI Chat profile.
+
+    Normal human contacts keep the legacy membership shape. A Flow bot is
+    delegated to the authenticated user who adds it, never to the client-sent
+    `user` / `user_email` arguments.
+    """
+    if not flow_supported():
+        return {}
+    profile = frappe.db.get_value(
+        "ClefinCode Chat Profile",
+        profile_id,
+        ["is_ai_bot", "flow_agent"],
+        as_dict=True,
+    ) if profile_id else None
+    if not profile or not cint(profile.is_ai_bot) or not profile.flow_agent:
+        return {}
+
+    owner = frappe.session.user
+    if not owner or owner in ("Guest", "Administrator"):
+        frappe.throw(
+            "An enabled System User must add the Flow AI assistant.",
+            exc=frappe.PermissionError,
+        )
+    owner_info = frappe.db.get_value("User", owner, ["enabled", "user_type"], as_dict=True)
+    if not owner_info or not cint(owner_info.enabled) or owner_info.user_type != "System User":
+        frappe.throw(
+            "The user adding the Flow AI assistant must be an enabled System User.",
+            exc=frappe.PermissionError,
+        )
+    if not frappe.db.exists("Flow Agent", profile.flow_agent):
+        frappe.throw(f"Flow Agent '{profile.flow_agent}' does not exist.")
+    if not frappe.db.get_value("Flow Agent", profile.flow_agent, "enabled"):
+        frappe.throw(f"Flow Agent '{profile.flow_agent}' is disabled.")
+    frappe.has_permission("Flow Agent", "read", profile.flow_agent, throw=True)
+
+    return {
+        "flow_added_by": owner,
+        "flow_joined_at": joined_at or frappe.utils.now_datetime(),
+    }
+
+
 @frappe.whitelist()
 def create_sub_channel(new_contributors , parent_channel , user , user_email , creation_date = None , last_active_sub_channel = None , user_to_remove = None , empty_contributor_list = 0):
-    creation_date = datetime.datetime.utcnow()
+    # Use Frappe's timezone-consistent clock for both the thread and the bot's
+    # flow_joined_at cutoff. datetime.utcnow() can disagree with the timezone
+    # used for Chat Message.creation and make pre-join messages appear newer.
+    creation_date = frappe.utils.now_datetime()
     frappe.db.sql(f"""UPDATE `tabClefinCode Chat Channel` SET chat_status = 'Closed' WHERE `name` = '{get_last_sub_channel(parent_channel)}'""")
     parent_channel_doc = frappe.get_doc("ClefinCode Chat Channel" , parent_channel)
     chat_topic = frappe.get_all("ClefinCode Chat Topic" , "name" , {"chat_channel":parent_channel, "topic_status" : "Open"})
     if empty_contributor_list == "1":
-        disable_contributor(parent_channel_doc , user_to_remove)
-        frappe.db.sql(f"""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = '{last_active_sub_channel}' AND user = '{user_to_remove}'""")
+        disable_contributor(parent_channel_doc, user_to_remove, last_active_sub_channel)
         frappe.db.commit()
         results = {
             "parent_channel" : parent_channel,
@@ -688,16 +742,15 @@ def create_sub_channel(new_contributors , parent_channel , user , user_email , c
             "realtime_type" : "create_sub_channel"            
         }
         for member in parent_channel_doc.members:
-            if member.platform == "Chat":
-                frappe.publish_realtime(event= parent_channel, message=results, user= member.user)
+            if member.platform == "Chat" and member.user:
+                frappe.publish_realtime(event=parent_channel, message=results, user=member.user)
         
         results2 = {'parent_channel' : parent_channel, "sub_channel" : "" , "realtime_type" : "create_sub_channel", "target_user" : user_to_remove, "chat_topic": chat_topic[0].name if chat_topic else None}
         return {"results" : [{"channel" : parent_channel}]}
     else:    
         if user_to_remove:  
             res = {'parent_channel' : parent_channel, "sub_channel" : "" , "realtime_type" : "create_sub_channel" , "target_user" : user_to_remove, "chat_topic": chat_topic[0].name if chat_topic else None} 
-            disable_contributor(parent_channel_doc , user_to_remove)         
-            frappe.db.sql(f"""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = '{last_active_sub_channel}' AND user = '{user_to_remove}'""")            
+            disable_contributor(parent_channel_doc, user_to_remove, last_active_sub_channel)
         
         if isinstance(new_contributors , str):
             new_contributors = json.loads(new_contributors)
@@ -714,13 +767,44 @@ def create_sub_channel(new_contributors , parent_channel , user , user_email , c
 
         if not user_to_remove:
             for user in parent_channel_doc.contributors:
-                if user.active == 1:                    
-                    sub_channel_doc.append("members" , {"profile_id" : get_profile_id(user.user) ,"user" : user.user ,"platform" : "Chat" ,"active" : 1 })
+                if user.active == 1:
+                    # Flow bot contributors have a Chat Profile but deliberately
+                    # no Frappe User/contact identity. Preserve their profile ID
+                    # when a new contributor thread is created.
+                    contributor_profile_id = getattr(user, "profile_id", None) or get_profile_id(getattr(user, "user", None))
+                    sub_channel_doc.append("members", {
+                        "profile_id": contributor_profile_id,
+                        "user": getattr(user, "user", None),
+                        "platform": "Chat",
+                        "active": 1,
+                        "flow_added_by": getattr(user, "flow_added_by", None),
+                        "flow_joined_at": getattr(user, "flow_joined_at", None),
+                    })
 
-        for user in new_contributors:            
-            sub_channel_doc.append("members" , {"profile_id" : get_profile_id(user["email"]) ,"user" : user["email"] ,"platform" : "Chat" , "active" : 1})            
+        flow_bot_contacts = set()
+        for contact in new_contributors:
+            contact_email = (contact.get("email") or "").strip()
+            profile_id = contact.get("profile_id") or get_profile_id(contact_email)
+            flow_fields = _flow_bot_membership_fields(profile_id, creation_date)
+            is_flow_bot = bool(flow_fields)
+            if is_flow_bot:
+                flow_bot_contacts.add(contact_email)
+
+            membership_values = {
+                "profile_id": profile_id,
+                # Flow bots are Chat Profiles, not Frappe Users. Do not use
+                # their synthetic contact identifier as a User recipient.
+                "user": None if is_flow_bot else contact_email,
+                "platform": "Chat",
+                "active": 1,
+                **flow_fields,
+            }
+            sub_channel_doc.append("members", membership_values)
             if not user_to_remove:
-                parent_channel_doc.append("contributors" , {"profile_id" : get_profile_id(user["email"]) ,"user" : user["email"] ,"platform" : "Chat" ,"channel" : sub_channel_doc.name, "active" : 1})        
+                parent_channel_doc.append("contributors", {
+                    **membership_values,
+                    "channel": sub_channel_doc.name,
+                })
         
         # Existing active contributors now share the newly created thread.
         # Without this update their `channel` points to an older thread.
@@ -739,7 +823,7 @@ def create_sub_channel(new_contributors , parent_channel , user , user_email , c
         }
         notification_title1 = get_room_name(parent_channel, parent_channel_doc.type, user_email)
         for member in parent_channel_doc.members:
-            if member.platform == "Chat":
+            if member.platform == "Chat" and member.user:
                 share_doctype("ClefinCode Chat Channel", sub_channel_doc.name, member.user)
                 results["send_date"] = convert_utc_to_user_timezone(creation_date, get_user_timezone(member.user)["results"][0]["time_zone"])
                 results["target_user"] = member.user
@@ -749,7 +833,7 @@ def create_sub_channel(new_contributors , parent_channel , user , user_email , c
         
         notification_title2 = get_room_name(parent_channel, "Contributor")
         for member in sub_channel_doc.members:
-            if member.platform == "Chat":
+            if member.platform == "Chat" and member.user:
                 share_doctype("ClefinCode Chat Channel", sub_channel_doc.name, member.user)
                 results["send_date"] = convert_utc_to_user_timezone(creation_date, get_user_timezone(member.user)["results"][0]["time_zone"])
                 results["target_user"] = member.user
@@ -762,6 +846,8 @@ def create_sub_channel(new_contributors , parent_channel , user , user_email , c
         notification_title3 = get_room_name(parent_channel, "Contributor")
         if not user_to_remove:
             for user in new_contributors:
+                if (user.get("email") or "").strip() in flow_bot_contacts:
+                    continue
                 sub_channel = get_last_closed_sub_channel_for_contributor(user["email"] , parent_channel)
                 if sub_channel:
                     results["send_date"] = convert_utc_to_user_timezone(creation_date, get_user_timezone(user["email"])["results"][0]["time_zone"])
@@ -779,8 +865,7 @@ def leave_contributor(parent_channel , user , creation_date = None , last_active
     frappe.db.sql(f"""UPDATE `tabClefinCode Chat Channel` SET chat_status = 'Closed' WHERE `name` = '{get_last_sub_channel(parent_channel)}'""")
     parent_channel_doc = frappe.get_doc("ClefinCode Chat Channel" , parent_channel)
     if empty_contributor_list == "1":
-        disable_contributor(parent_channel_doc , user_to_remove)
-        frappe.db.sql(f"""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = '{last_active_sub_channel}' AND user = '{user_to_remove}'""")
+        disable_contributor(parent_channel_doc, user_to_remove, last_active_sub_channel)
         frappe.db.commit()
         results = {
             "parent_channel" : parent_channel,
@@ -1296,131 +1381,1165 @@ def _ai_reply_already_exists(msg, bot_profile_id):
     )
 
 
-def _queue_ai_replies_for_message(channel_doc, msg):
-    """Enqueue every eligible AI bot independently, without blocking send()."""
-    if msg.message_type == "information":
-        return
+AI_STATE_TTL = 960  # seconds; a little longer than the 900s job timeout
 
-    sender_profile_id = get_profile_id(msg.sender_email) or getattr(msg, "sender", None)
-    if not sender_profile_id:
-        return
-    if cint(frappe.db.get_value(
-        "ClefinCode Chat Profile", sender_profile_id, "is_ai_bot"
-    ) or 0):
-        return  # An AI response must not trigger another bot response.
 
+def _ai_cache():
+    return frappe.cache() if callable(frappe.cache) else frappe.cache
+
+
+def _ai_state_key(message_name, bot_profile_id):
+    return f"cc_ai_state:{frappe.local.site}:{message_name}:{bot_profile_id}"
+
+
+def _get_ai_state(message_name, bot_profile_id):
+    """Return {"state": queued|running|failed, "started": epoch, "error": str}."""
+    try:
+        value = _ai_cache().get_value(_ai_state_key(message_name, bot_profile_id))
+        return value if isinstance(value, dict) else {}
+    except Exception:
+        return {}
+
+
+def _set_ai_state(message_name, bot_profile_id, state, **extra):
+    try:
+        key = _ai_state_key(message_name, bot_profile_id)
+        if state is None:
+            _ai_cache().delete_value(key)
+        else:
+            previous = _get_ai_state(message_name, bot_profile_id)
+            payload = {"state": state, "started": previous.get("started") or time.time()}
+            payload.update(extra)
+            _ai_cache().set_value(key, payload, expires_in_sec=AI_STATE_TTL)
+    except Exception:
+        # Status is cosmetic; it must never block message delivery.
+        pass
+
+
+def _ai_status_recipients(channel_doc, msg):
+    """Active human users who can see the message's chat scope."""
+    users = set()
     sub_channel = getattr(msg, "sub_channel", None) or None
-    candidates = {}  # profile ID -> is_contributor (keep first, avoid duplicates)
+    if sub_channel:
+        try:
+            thread = frappe.get_doc("ClefinCode Chat Channel", sub_channel)
+            for row in thread.members or []:
+                if getattr(row, "user", None) and cint(getattr(row, "active", 1)):
+                    users.add(row.user)
+        except Exception:
+            pass
+    else:
+        for row in channel_doc.members or []:
+            if (getattr(row, "platform", None) == "Chat"
+                    and not cint(getattr(row, "is_removed", 0))
+                    and getattr(row, "user", None)):
+                users.add(row.user)
+    return users
 
-    if not sub_channel:
-        for member in channel_doc.members or []:
-            if (member.platform == "Chat"
-                    and not cint(getattr(member, "is_removed", 0))
-                    and member.profile_id):
-                candidates.setdefault(member.profile_id, False)
 
-    for contributor in channel_doc.contributors or []:
-        if _contributor_matches_thread(contributor, channel_doc.name, sub_channel):
-            candidates.setdefault(contributor.profile_id, True)
+def _publish_ai_status(channel_doc, msg, bot_profile_id, state, bot_name=None, detail=None):
+    """Tell the open chat windows what the bot is doing (queued/running/error/done).
+
+    Sent on the same realtime event the chat window already listens to, with a
+    dedicated realtime_type so the front-end can show a live "thinking" row.
+    """
+    try:
+        sub_channel = getattr(msg, "sub_channel", None) or None
+        payload = {
+            "realtime_type": "ai_status",
+            "channel": channel_doc.name,
+            "sub_channel": sub_channel,
+            "chat_topic": getattr(msg, "chat_topic", None) or None,
+            "message_name": msg.name,
+            "bot_profile": bot_profile_id,
+            "bot_name": bot_name or bot_profile_id,
+            "state": state,
+            "detail": detail,
+            "started": _get_ai_state(msg.name, bot_profile_id).get("started"),
+        }
+        event = sub_channel or channel_doc.name
+        owner = frappe.session.user
+        if owner and owner in _ai_status_recipients(channel_doc, msg):
+            frappe.publish_realtime(event=event, message=payload, user=owner)
+    except Exception:
+        pass
+
+
+def _get_active_flow_bot_membership(channel_doc, bot_profile_id, sub_channel=None):
+    """Return the most recently added active membership for this bot.
+
+    A bot can have stale duplicate rows if it was previously added as a Member
+    and later re-added as a Contributor (or vice versa). Prefer the newest
+    membership; on an identical timestamp prefer Contributor because it is the
+    more restrictive history scope.
+    """
+    if not flow_supported():
+        return None, None
+    candidates = []
+
+    for row in (channel_doc.members or []):
+        if (
+            getattr(row, "profile_id", None) == bot_profile_id
+            and getattr(row, "platform", None) == "Chat"
+            and not cint(getattr(row, "is_removed", 0))
+            and (getattr(row, "active", None) is None or cint(getattr(row, "active", 0)))
+        ):
+            joined_at = getattr(row, "flow_joined_at", None)
+            if joined_at:
+                candidates.append((frappe.utils.get_datetime(joined_at), 0, False, row))
+
+    for row in (channel_doc.contributors or []):
+        if (
+            getattr(row, "profile_id", None) == bot_profile_id
+            and _contributor_matches_thread(row, channel_doc.name, sub_channel)
+        ):
+            joined_at = getattr(row, "flow_joined_at", None)
+            if joined_at:
+                # Contributor wins timestamp ties to avoid accidentally
+                # exposing pre-join history through a stale Member row.
+                candidates.append((frappe.utils.get_datetime(joined_at), 1, True, row))
 
     if not candidates:
-        return
+        return None, None
 
-    bots = frappe.get_all(
-        "ClefinCode Chat Profile",
-        filters={"name": ["in", list(candidates)], "is_ai_bot": 1},
-        fields=["name"],
-        limit_page_length=0,
-    )
-    bot_ids = {row.name for row in bots}
-    for bot_profile_id, is_contributor in candidates.items():
-        if bot_profile_id not in bot_ids:
+    _, _, is_contributor, membership = max(candidates, key=lambda item: (item[0], item[1]))
+    return is_contributor, membership
+
+
+def _get_flow_bot_candidates_for_message(channel_doc, msg):
+    """Return active Flow-backed bot memberships eligible for this message."""
+    if not flow_supported():
+        return []
+    sub_channel = getattr(msg, "sub_channel", None) or None
+    flow_bots = []
+
+    # Resolve each profile to one authoritative membership. This is important
+    # when a bot was previously a Member and was later re-added as a Contributor:
+    # a stale Member row must not cause full channel history to be exposed.
+    profile_ids = {
+        getattr(row, "profile_id", None)
+        for row in list(channel_doc.members or []) + list(channel_doc.contributors or [])
+        if getattr(row, "profile_id", None)
+    }
+
+    for bot_profile_id in profile_ids:
+        is_contributor, membership = _get_active_flow_bot_membership(
+            channel_doc, bot_profile_id, sub_channel
+        )
+        if not membership:
             continue
-        try:
-            # Register BEFORE the message transaction commits; the worker
-            # starts only after that commit, with a fresh persisted message.
-            frappe.enqueue(
-                AI_REPLY_JOB,
-                queue="default",
-                timeout=900,
-                enqueue_after_commit=True,
-                job_id=f"cc_ai_reply::{msg.name}::{bot_profile_id}",
-                deduplicate=True,
-                chat_message_name=msg.name,
-                bot_profile_id=bot_profile_id,
-                is_contributor=is_contributor,
-            )
-            log_ai_event(
-                "ai_queued", chat_message=msg.name,
-                chat_channel=msg.chat_channel, chat_topic=msg.chat_topic,
-                sub_channel=sub_channel, bot_profile=bot_profile_id,
-                is_contributor=is_contributor,
-            )
-        except Exception:
-            frappe.log_error(
-                title="AI reply queue failed",
-                message=frappe.get_traceback(),
-            )
+        if getattr(membership, "flow_added_by", None) != frappe.session.user:
+            continue
 
-
-def process_ai_reply_for_message(chat_message_name, bot_profile_id, is_contributor=False):
-    """Frappe RQ worker entrypoint: reload exact message and reply in its topic."""
-    if not frappe.db.exists("ClefinCode Chat Message", chat_message_name):
-        return
-    msg = frappe.get_doc("ClefinCode Chat Message", chat_message_name)
-    if cint(getattr(msg, "is_deleted", 0)) or msg.message_type == "information":
-        return
-
-    channel = frappe.get_doc("ClefinCode Chat Channel", msg.chat_channel)
-    is_contributor = bool(cint(is_contributor))
-    if is_contributor:
-        member = next(
-            (row for row in (channel.contributors or [])
-             if row.profile_id == bot_profile_id
-             and _contributor_matches_thread(row, channel.name, msg.sub_channel)),
-            None,
+        profile = frappe.db.get_value(
+            "ClefinCode Chat Profile",
+            bot_profile_id,
+            ["name", "full_name", "is_ai_bot", "flow_agent", "ai_agent_profile"],
+            as_dict=True,
         )
-    else:
-        if msg.sub_channel:
-            return  # Normal members cannot answer contributor-only messages.
-        member = next(
-            (row for row in (channel.members or [])
-             if row.profile_id == bot_profile_id
-             and row.platform == "Chat"
-             and not cint(getattr(row, "is_removed", 0))),
-            None,
-        )
-    if not member:
-        log_ai_event(
-            "ai_skip", chat_message=msg.name, bot_profile=bot_profile_id,
-            reason="bot_membership_changed",
-        )
-        return
+        if not profile or not cint(profile.is_ai_bot) or not (profile.flow_agent or profile.ai_agent_profile):
+            continue
 
-    sender_profile_id = get_profile_id(msg.sender_email) or getattr(msg, "sender", None)
-    if not sender_profile_id:
-        log_ai_event("ai_skip", chat_message=msg.name, reason="sender_profile_missing")
-        return
-
-    # The lock and persisted-reply check protect against duplicate queue jobs
-    # and re-deliveries for the *same* trigger; different topics have different
-    # message IDs and do not block each other's model requests.
-    lock_name = f"cc_ai_trigger:{frappe.local.site}:{chat_message_name}:{bot_profile_id}"
-    with _ai_redis_lock(lock_name, timeout=900, blocking_timeout=120):
+        # A message must be strictly newer than the selected membership. A
+        # Contributor's timestamp therefore limits both the AI input history
+        # and the messages eligible for a manual response.
+        joined_at = getattr(membership, "flow_joined_at", None)
+        if not joined_at or frappe.utils.get_datetime(msg.creation) <= frappe.utils.get_datetime(joined_at):
+            continue
         if _ai_reply_already_exists(msg, bot_profile_id):
-            log_ai_event(
-                "ai_skip", chat_message=msg.name, bot_profile=bot_profile_id,
-                chat_topic=msg.chat_topic, reason="reply_already_exists",
-            )
-            return
-        process_ai_reply_job(
-            member, sender_profile_id, channel.name, msg,
-            is_contributor=is_contributor, raise_on_error=True,
+            continue
+
+        ai_state = _get_ai_state(msg.name, profile.name)
+        flow_bots.append({
+            "profile_id": profile.name,
+            "label": profile.full_name or profile.name,
+            "flow_agent": profile.flow_agent,
+            "is_contributor": bool(is_contributor),
+            "execution_owner": getattr(membership, "flow_added_by", None),
+            "auto": False,
+            "state": ai_state.get("state"),
+            "started": ai_state.get("started"),
+            "error": ai_state.get("error"),
+        })
+
+    return flow_bots
+
+
+def _verify_flow_message_sender(msg, channel_doc, candidate_user):
+    """Verify the real message author independently from the delegated bot owner.
+
+    sender_email may be absent on older/imported Chat messages. In that case,
+    the authenticated request identity is accepted only when its Chat Profile
+    matches the persisted message.sender value.
+    """
+    candidate_user = (candidate_user or "").strip()
+    if not candidate_user or candidate_user in ("Guest", "Administrator"):
+        frappe.throw("A valid authenticated Chat message sender is required.", exc=frappe.PermissionError)
+
+    stored_sender = (getattr(msg, "sender_email", None) or "").strip()
+    if stored_sender and stored_sender != candidate_user:
+        frappe.throw("The authenticated user does not match the persisted Chat message author.", exc=frappe.PermissionError)
+
+    stored_profile = (getattr(msg, "sender", None) or "").strip()
+    candidate_profile = get_profile_id(candidate_user)
+    if stored_profile and candidate_profile and frappe.db.exists("ClefinCode Chat Profile", stored_profile) and stored_profile != candidate_profile:
+        frappe.throw("The authenticated user does not match the Chat message profile.", exc=frappe.PermissionError)
+    if not stored_sender and not (stored_profile and candidate_profile == stored_profile):
+        frappe.throw("The queued Chat message sender could not be verified.", exc=frappe.PermissionError)
+
+    previous_user = frappe.session.user
+    try:
+        frappe.set_user(candidate_user)
+        _assert_flow_message_sender_and_membership(msg, channel_doc)
+    finally:
+        frappe.set_user(previous_user)
+    return candidate_user
+
+
+def _assert_flow_message_sender_and_membership(msg, channel_doc):
+    """Validate the authenticated user belongs to the message scope."""
+    current_user = frappe.session.user
+    if not current_user or current_user == "Guest":
+        frappe.throw("Sign in to request an AI response.", exc=frappe.PermissionError)
+
+    current_profile_id = get_profile_id(current_user)
+
+    sub_channel = getattr(msg, "sub_channel", None) or None
+    if getattr(msg, "chat_topic", None):
+        _validate_chat_scope(channel_doc.name, msg.chat_topic)
+    if sub_channel:
+        _validate_sub_channel_scope(channel_doc.name, sub_channel)
+
+    if channel_doc.chat_status == "Closed" or (msg.chat_topic and not get_topic_open_context(msg.chat_topic).get("can_write")):
+        frappe.throw("Chat scope is read-only.", exc=frappe.PermissionError)
+    if sub_channel:
+        # A parent-channel member is not automatically a member of a private
+        # contributor thread. Validate membership in the exact sub-channel.
+        thread = frappe.get_doc("ClefinCode Chat Channel", sub_channel)
+        if thread.chat_status == "Closed":
+            frappe.throw("Thread is closed.", exc=frappe.PermissionError)
+        is_member = any(
+            (getattr(row, "user", None) == current_user
+             or (current_profile_id and getattr(row, "profile_id", None) == current_profile_id))
+            and (not hasattr(row, "active") or cint(getattr(row, "active", 0)))
+            for row in (thread.members or [])
         )
+        if not is_member:
+            is_member = any(
+                _contributor_matches_thread(row, channel_doc.name, sub_channel)
+                and (
+                    getattr(row, "user", None) == current_user
+                    or (current_profile_id and getattr(row, "profile_id", None) == current_profile_id)
+                )
+                for row in (channel_doc.contributors or [])
+            )
+    else:
+        is_member = any(
+            getattr(row, "platform", None) == "Chat"
+            and not cint(getattr(row, "is_removed", 0))
+            and (
+                getattr(row, "user", None) == current_user
+                or (current_profile_id and getattr(row, "profile_id", None) == current_profile_id)
+            )
+            for row in (channel_doc.members or [])
+        )
+        if not is_member:
+            is_member = any(
+                _contributor_matches_thread(row, channel_doc.name, None)
+                and (
+                    getattr(row, "user", None) == current_user
+                    or (current_profile_id and getattr(row, "profile_id", None) == current_profile_id)
+                )
+                for row in (channel_doc.contributors or [])
+            )
+
+    if not is_member:
+        frappe.throw(
+            "You are no longer an active member of this Chat channel.",
+            exc=frappe.PermissionError,
+        )
+
+    return current_user
+
+
+def _is_invitation_only_content(content):
+    """Return True when content contains only one or more @mention tokens.
+
+    This is evaluated on the server before saving too; the browser's
+    defer_ai_reply flag is only a hint and must not be trusted for invitation
+    messages.
+    """
+    soup = BeautifulSoup(content or "", "html.parser")
+    for mention in soup.select(
+        ".mention, .ql-mention, .ql-mention-denotation-char, [data-mention]"
+    ):
+        mention.decompose()
+
+    remaining_text = soup.get_text(" ", strip=True)
+    remaining_text = re.sub(r"(?<![\w])@[\w.+-]+", "", remaining_text)
+    return not re.sub(r"[\W_]+", "", remaining_text, flags=re.UNICODE)
+
+
+def _is_invitation_only_message(msg):
+    """Return True for a saved message made only of contributor mention tokens."""
+    return _is_invitation_only_content(getattr(msg, "content", None) or "")
+
+
+def _manual_ai_latest(channel, sub_channel=None, chat_topic=None):
+    filters = {
+        "chat_channel": channel,
+        "sub_channel": sub_channel or ["is", "not set"],
+        "is_deleted": 0,
+        "message_type": ["!=", "information"],
+        "ai_reply_deferred": 0,
+        "only_receive_by": ["is", "not set"],
+    }
+    if chat_topic:
+        filters["chat_topic"] = chat_topic
+
+    # Search newest-first and skip invitation-only messages. Do not simply
+    # exclude every is_mention message: a real question may also mention a user.
+    rows = frappe.get_all(
+        "ClefinCode Chat Message",
+        filters=filters,
+        fields=["name", "content"],
+        order_by="creation desc, name desc",
+        limit_page_length=50,
+    )
+    for row in rows:
+        msg = frappe.get_doc("ClefinCode Chat Message", row.name)
+        if not _is_invitation_only_message(msg):
+            return msg
+    return None
+
+
+def _manual_ai_latest_matches(msg):
+    latest = _manual_ai_latest(msg.chat_channel, msg.sub_channel, msg.chat_topic)
+    if not latest or latest.name != msg.name or msg.only_receive_by:
+        return False
+    profile = get_profile_id(msg.sender_email) or msg.sender
+    return bool(profile and not cint(frappe.db.get_value("ClefinCode Chat Profile", profile, "is_ai_bot")))
 
 
 @frappe.whitelist()
-def send(content, user, room , email, send_date = None , is_first_message = 0,is_forwarded=0, attachment = None , sub_channel = None , is_link = None , is_media = None , is_document = None, is_voice_clip = None , file_id = None , message_type = "" , message_template_type= "", only_receive_by = None , id_message_local_from_app = None , id_channel_local_from_app = None , chat_topic = None, is_screenshot = 0,reply_to_message_name=None,forwarded_from=None,whatsapp_message_id=None,override_variables=None ):
+def get_manual_ai_state(channel, sub_channel=None, chat_topic=None):
+    if not flow_supported():
+        return {"bots": []}
+    _validate_chat_scope(channel, chat_topic)
+    _validate_sub_channel_scope(channel, sub_channel)
+    msg = _manual_ai_latest(channel, sub_channel, chat_topic)
+    if not msg:
+        return {"bots": []}
+    doc = frappe.get_doc("ClefinCode Chat Channel", channel)
+    _assert_flow_message_sender_and_membership(msg, doc)
+    if not _manual_ai_latest_matches(msg):
+        return {"bots": []}
+    return {"message_name": msg.name, "bots": _get_flow_bot_candidates_for_message(doc, msg)}
+
+
+def _assert_chat_scope_membership_for_flow(channel_doc, sub_channel=None):
+    """Validate that the current user belongs to the exact chat scope."""
+    current_user = frappe.session.user
+    if not current_user or current_user == "Guest":
+        frappe.throw("Sign in to open this Flow conversation.", exc=frappe.PermissionError)
+
+    current_profile_id = get_profile_id(current_user)
+    if sub_channel:
+        _validate_sub_channel_scope(channel_doc.name, sub_channel)
+        thread = frappe.get_doc("ClefinCode Chat Channel", sub_channel)
+        if thread.chat_status == "Closed":
+            frappe.throw("This contributor conversation is closed.", exc=frappe.PermissionError)
+        is_member = any(
+            (getattr(row, "user", None) == current_user
+             or (current_profile_id and getattr(row, "profile_id", None) == current_profile_id))
+            and cint(getattr(row, "active", 0))
+            for row in (thread.members or [])
+        )
+        if not is_member:
+            is_member = any(
+                _contributor_matches_thread(row, channel_doc.name, sub_channel)
+                and (getattr(row, "user", None) == current_user
+                     or (current_profile_id and getattr(row, "profile_id", None) == current_profile_id))
+                for row in (channel_doc.contributors or [])
+            )
+    else:
+        is_member = any(
+            getattr(row, "platform", None) == "Chat"
+            and not cint(getattr(row, "is_removed", 0))
+            and (getattr(row, "user", None) == current_user
+                 or (current_profile_id and getattr(row, "profile_id", None) == current_profile_id))
+            for row in (channel_doc.members or [])
+        )
+
+    if not is_member:
+        frappe.throw("You are no longer an active member of this Chat channel.", exc=frappe.PermissionError)
+
+    return current_user
+
+
+@frappe.whitelist()
+def get_flow_bots_available_for_group(channel):
+    """List Flow-backed AI profiles that can be added to this group."""
+    if not flow_supported():
+        return {"bots": []}
+    channel_doc = frappe.get_doc("ClefinCode Chat Channel", channel)
+    if channel_doc.type != "Group" or not cint(channel_doc.is_parent):
+        frappe.throw("Flow bots can only be added to a parent group channel.")
+
+    current_user = frappe.session.user
+    if not current_user or current_user == "Guest":
+        frappe.throw("Sign in to manage group AI assistants.", exc=frappe.PermissionError)
+    current_profile = get_profile_id(current_user)
+    is_member = any(
+        getattr(row, "platform", None) == "Chat"
+        and not cint(getattr(row, "is_removed", 0))
+        and (getattr(row, "user", None) == current_user
+             or (current_profile and getattr(row, "profile_id", None) == current_profile))
+        for row in (channel_doc.members or [])
+    )
+    if not is_member:
+        frappe.throw("Only active group members can add an AI assistant.", exc=frappe.PermissionError)
+
+    existing = {row.profile_id for row in (channel_doc.members or []) if row.profile_id and not cint(getattr(row, "is_removed", 0))}
+    existing.update(row.profile_id for row in (channel_doc.contributors or []) if row.profile_id and cint(getattr(row, "active", 0)))
+    profiles = frappe.get_all(
+        "ClefinCode Chat Profile",
+        filters={"is_ai_bot": 1, "is_deleted": 0, "flow_agent": ["is", "set"]},
+        fields=["name", "full_name", "flow_agent"],
+        order_by="full_name asc", limit_page_length=0,
+    )
+    result = []
+    for profile in profiles:
+        if profile.name in existing:
+            continue
+        if not frappe.db.exists("Flow Agent", profile.flow_agent):
+            continue
+        if not cint(frappe.db.get_value("Flow Agent", profile.flow_agent, "enabled")):
+            continue
+        if not frappe.has_permission("Flow Agent", "read", profile.flow_agent):
+            continue
+        result.append({"profile_id": profile.name, "label": profile.full_name or profile.name, "flow_agent": profile.flow_agent})
+    return {"bots": result}
+
+
+@frappe.whitelist()
+def add_flow_bot_to_group(channel, profile_id, role):
+    """Add a Flow bot as a normal group member or as a history-limited contributor.
+
+    Bot rows deliberately have no Frappe User identity. Flow sessions are created
+    separately for the human who opens/runs the bot, preserving that user's ACLs.
+    """
+    if not flow_supported():
+        return {"disabled": True}
+    role = (role or "").strip().lower()
+    if role not in ("member", "contributor"):
+        frappe.throw("Role must be Member or Contributor.")
+
+    channel_doc = frappe.get_doc("ClefinCode Chat Channel", channel)
+    if channel_doc.type != "Group" or not cint(channel_doc.is_parent):
+        frappe.throw("Flow bots can only be added to a parent group channel.")
+    current_user = frappe.session.user
+    current_profile = get_profile_id(current_user)
+    is_member = any(
+        getattr(row, "platform", None) == "Chat"
+        and not cint(getattr(row, "is_removed", 0))
+        and (getattr(row, "user", None) == current_user
+             or (current_profile and getattr(row, "profile_id", None) == current_profile))
+        for row in (channel_doc.members or [])
+    )
+    if not is_member:
+        frappe.throw("Only active group members can add an AI assistant.", exc=frappe.PermissionError)
+
+    profile = frappe.get_doc("ClefinCode Chat Profile", profile_id)
+    if not cint(profile.is_ai_bot) or not profile.flow_agent:
+        frappe.throw("Select a Chat AI bot connected to a Flow Agent.")
+    if not frappe.db.get_value("Flow Agent", profile.flow_agent, "enabled"):
+        frappe.throw("The linked Flow Agent is disabled.")
+    frappe.has_permission("Flow Agent", "read", profile.flow_agent, throw=True)
+
+    if any(row.profile_id == profile_id and not cint(getattr(row, "is_removed", 0)) for row in (channel_doc.members or [])) or any(row.profile_id == profile_id and cint(getattr(row, "active", 0)) for row in (channel_doc.contributors or [])):
+        return {"added": False, "already_exists": True, "profile_id": profile_id}
+
+    joined_at = frappe.utils.now_datetime()
+    if role == "member":
+        channel_doc.append("members", {
+            "profile_id": profile_id, "user": None, "platform": "Chat",
+            "active": 1, "is_removed": 0, "is_admin": 0,
+            "channel_last_message_number": cint(channel_doc.last_message_number or 0),
+            "last_message_read": cint(channel_doc.last_message_number or 0),
+            "flow_added_by": current_user, "flow_joined_at": joined_at,
+        })
+        channel_doc.save(ignore_permissions=True)
+    else:
+        # Attach the bot to the current open contributor thread when one is
+        # selected. The timestamp is also enforced when it receives parent-chat
+        # messages, so old group history is never replayed to this contributor.
+        thread_name = None
+        if frappe.db.exists("ClefinCode Chat Channel", {"parent_channel": channel, "chat_status": "Open"}):
+            thread_name = frappe.db.get_value(
+                "ClefinCode Chat Channel", {"parent_channel": channel, "chat_status": "Open"},
+                "name", order_by="creation desc"
+            )
+        if thread_name:
+            thread = frappe.get_doc("ClefinCode Chat Channel", thread_name)
+            if not any(row.profile_id == profile_id for row in (thread.members or [])):
+                thread.append("members", {
+                    "profile_id": profile_id, "user": None, "platform": "Chat", "active": 1,
+                    "flow_added_by": current_user, "flow_joined_at": joined_at,
+                })
+            thread.save(ignore_permissions=True)
+        channel_doc.append("contributors", {
+            "profile_id": profile_id, "user": None, "platform": "Chat", "active": 1,
+            "channel": thread_name or channel,
+            "flow_added_by": current_user, "flow_joined_at": joined_at,
+        })
+        channel_doc.save(ignore_permissions=True)
+
+    frappe.db.commit()
+    frappe.publish_realtime(
+        event=channel,
+        message={"realtime_type": "flow_bot_added", "channel": channel,
+                 "profile_id": profile_id, "role": role},
+        user=current_user,
+    )
+    return {"added": True, "profile_id": profile_id, "role": role,
+            "added_by": current_user, "joined_at": str(joined_at)}
+
+
+def _is_flow_contributor_membership(membership):
+    """Identify a contributor row without relying on one Frappe child-row attribute."""
+    return bool(
+        getattr(membership, "parentfield", None) == "contributors"
+        or getattr(membership, "doctype", None) == "ClefinCode Chat Channel Contributor"
+    )
+
+
+def _chat_flow_conversation_scope(
+    channel, sub_channel, chat_topic, profile_id, membership, is_contributor=None
+):
+    """Return a stable identity for one user's Flow conversation in a Chat scope.
+
+    Contributor join timestamps are deliberately excluded from the Flow identity:
+    removing and re-adding the same bot must reopen its existing Flow Session.
+    The join timestamp remains on the membership row and is still used separately
+    to limit which Chat messages are supplied as new input after a rejoin.
+    """
+    scope = [channel, sub_channel or None, chat_topic or None, profile_id]
+    contributor = (
+        _is_flow_contributor_membership(membership)
+        if is_contributor is None else bool(is_contributor)
+    )
+    if contributor:
+        scope.append("contributor-history-v3")
+    return scope
+
+
+def _flow_chat_session_title(channel_doc, profile, conversation_scope, role, legacy=False):
+    """Build a readable Flow title while retaining a deterministic unique suffix."""
+    import hashlib
+    import json
+
+    current_user = frappe.session.user
+    flow_agent = (profile.flow_agent or "").strip()
+    scope_key = hashlib.sha256(json.dumps(
+        [current_user, flow_agent, conversation_scope],
+        sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    channel_label = " ".join(str(channel_doc.channel_name or channel_doc.name).split())
+    bot_label = " ".join(str(profile.full_name or profile.name).split())
+    topic = conversation_scope[2]
+    if topic and not legacy:
+        subject = frappe.db.get_value("ClefinCode Chat Topic", topic, "subject") or topic
+        subject = " ".join(str(subject).split())
+        readable = f"{channel_label[:35]} - Topic: {subject[:45]} - {role} - {bot_label[:20]}"[:120]
+        return f"{readable} [{scope_key[:16]}]", scope_key
+    if role.lower() == "contributor":
+        readable = f"{channel_label} - Contributor - {bot_label}"[:120]
+        return f"{readable} [{scope_key[:16]}]", scope_key
+
+    # Preserve the existing Member title format so existing Member sessions
+    # continue to be found without migration.
+    readable = f"Chat: {channel_label}"[:120]
+    return f"{readable} [{scope_key[:16]}]", scope_key
+
+
+def _find_chat_flow_session(channel_doc, profile, scope, role):
+    """Reuse existing topic sessions, including titles from the earlier patch."""
+    title, key = _flow_chat_session_title(channel_doc, profile, scope, role)
+    owner = frappe.session.user
+    names = [title]
+    if scope[2]:
+        names.append(_flow_chat_session_title(channel_doc, profile, scope, role, legacy=True)[0])
+        # A renamed topic/channel must not create a new conversation.
+        matches = frappe.get_all("Flow Session", filters={"owner": owner,
+            "title": ["like", f"% [{key[:16]}]"]}, pluck="name", limit_page_length=2)
+        if len(matches) == 1 and frappe.has_permission("Flow Session", "read", matches[0]):
+            return matches[0], title
+    for candidate in names:
+        name = frappe.db.get_value("Flow Session", {"owner": owner, "title": candidate}, "name")
+        if name and frappe.has_permission("Flow Session", "read", name):
+            return name, title
+    return None, title
+
+
+def _migrate_previous_contributor_flow_session(
+    channel_doc, channel, sub_channel, chat_topic, profile, current_user,
+    new_title, flow_agent_name,
+):
+    """Adopt a pre-v3 session after the same contributor is re-added.
+
+    Older versions included each membership's flow_joined_at in the session key.
+    Inactive membership rows retain that timestamp, allowing us to find the old
+    session once and rename it to the new stable identity.
+    """
+    import hashlib
+    import json
+
+    if not frappe.db.has_column("ClefinCode Chat Channel Contributor", "flow_joined_at"):
+        return None
+    old_rows = frappe.get_all(
+        "ClefinCode Chat Channel Contributor",
+        filters={
+            "parent": channel,
+            "profile_id": profile.name,
+            "active": 0,
+            "flow_added_by": current_user,
+        },
+        fields=["name", "flow_joined_at"],
+        order_by="flow_joined_at desc",
+        limit_page_length=0,
+    )
+    if not old_rows:
+        return None
+
+    readable_channel = " ".join(str(channel_doc.channel_name or channel).split())[:60]
+    for old_row in old_rows:
+        old_joined_at = old_row.get("flow_joined_at")
+        if not old_joined_at:
+            continue
+        old_scope = [
+            channel, sub_channel or None, chat_topic or None, profile.name,
+            "contributor-history-v2", str(old_joined_at),
+        ]
+        old_key = hashlib.sha256(json.dumps(
+            [current_user, flow_agent_name, old_scope],
+            sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+        old_titles = (
+            f"Chat: {readable_channel} [{old_key[:16]}]",
+            f"ClefinCode Chat: {old_key}",
+        )
+        for old_title in old_titles:
+            old_session_name = frappe.db.get_value(
+                "Flow Session", {"owner": current_user, "title": old_title}, "name"
+            )
+            if not old_session_name:
+                continue
+            existing_name = frappe.db.get_value(
+                "Flow Session", {"owner": current_user, "title": new_title}, "name"
+            )
+            if existing_name:
+                return existing_name
+            old_session = frappe.get_doc("Flow Session", old_session_name)
+            old_session.check_permission("read")
+            old_session.title = new_title
+            old_session.save(ignore_permissions=True)
+            return old_session.name
+    return None
+
+
+@frappe.whitelist()
+def get_chat_flow_sessions(channel, sub_channel=None, chat_topic=None):
+    """List Flow bots in the current chat scope and this user's matching sessions."""
+    if not flow_supported():
+        return {"bots": []}
+    _validate_chat_scope(channel, chat_topic)
+    _validate_sub_channel_scope(channel, sub_channel)
+    channel_doc = frappe.get_doc("ClefinCode Chat Channel", channel)
+    current_user = _assert_chat_scope_membership_for_flow(channel_doc, sub_channel)
+
+    candidate_rows = []
+    if sub_channel:
+        # The parent channel's AI bot is the channel assistant and can answer
+        # questions in its private contributor threads. Human parent members
+        # are not candidates because the profile check below requires is_ai_bot.
+        candidate_rows = [
+            row for row in (channel_doc.contributors or [])
+            if _contributor_matches_thread(row, channel, sub_channel)
+        ]
+        candidate_rows.extend(
+            row for row in (channel_doc.members or [])
+            if getattr(row, "platform", None) == "Chat"
+            and not cint(getattr(row, "is_removed", 0))
+        )
+    else:
+        candidate_rows = [
+            row for row in (channel_doc.members or [])
+            if getattr(row, "platform", None) == "Chat"
+            and not cint(getattr(row, "is_removed", 0))
+        ]
+        candidate_rows.extend(
+            row for row in (channel_doc.contributors or [])
+            if _contributor_matches_thread(row, channel, None)
+        )
+
+    active_rows = candidate_rows[:]
+    # Historical membership is for opening an existing session only, never AI execution.
+    candidate_rows.extend(row for row in (channel_doc.members or [])
+                          if getattr(row, "platform", None) == "Chat"
+                          and cint(getattr(row, "is_removed", 0)))
+    candidate_rows.extend(row for row in (channel_doc.contributors or [])
+                          if getattr(row, "platform", None) == "Chat"
+                          and not cint(getattr(row, "active", 0)))
+    bots = []
+    seen = set()
+    for member in candidate_rows:
+        profile_id = getattr(member, "profile_id", None)
+        if not profile_id:
+            continue
+        is_active = member in active_rows
+        profile = frappe.db.get_value(
+            "ClefinCode Chat Profile", profile_id,
+            ["name", "full_name", "is_ai_bot", "flow_agent"], as_dict=True,
+        )
+        # Opening the native Flow workspace is reserved for the user who added
+        # this bot to the group. Only that user can request AI replies.
+        added_by = getattr(member, "flow_added_by", None)
+        if added_by != current_user:
+            continue
+        if not profile or not cint(profile.is_ai_bot) or not profile.flow_agent:
+            continue
+        if (not frappe.db.exists("Flow Agent", profile.flow_agent)
+                or not frappe.db.get_value("Flow Agent", profile.flow_agent, "enabled")):
+            continue
+        if not frappe.has_permission("Flow Agent", "read", profile.flow_agent):
+            continue
+
+        is_contributor = _is_flow_contributor_membership(member)
+        conversation_scope = _chat_flow_conversation_scope(
+            channel, sub_channel, chat_topic, profile.name, member,
+            is_contributor=is_contributor,
+        )
+        role_label = "Contributor" if is_contributor else "Member"
+        identity = (profile_id, role_label)
+        if identity in seen:
+            continue
+        session_title, _scope_key = _flow_chat_session_title(
+            channel_doc, profile, conversation_scope, role_label,
+        )
+        session_name, session_title = _find_chat_flow_session(
+            channel_doc, profile, conversation_scope, role_label,
+        )
+        if not session_name and is_contributor:
+            session_name = _migrate_previous_contributor_flow_session(
+                channel_doc, channel, sub_channel, chat_topic, profile,
+                current_user, session_title, profile.flow_agent,
+            )
+        if session_name and not frappe.has_permission("Flow Session", "read", session_name):
+            session_name = None
+
+        if not is_active and not session_name:
+            continue
+        seen.add(identity)
+        bots.append({
+            "active": is_active,
+            "profile_id": profile.name,
+            "label": profile.full_name or profile.name,
+            "flow_agent": profile.flow_agent,
+            "session_name": session_name,
+            "session_title": session_title,
+            "role": role_label,
+            "topic_subject": (frappe.db.get_value("ClefinCode Chat Topic", chat_topic, "subject") or chat_topic) if chat_topic else None,
+        })
+
+    return {"bots": bots}
+
+
+@frappe.whitelist()
+def get_or_create_chat_flow_session(channel, profile_id, sub_channel=None, chat_topic=None, existing_session=None):
+    """Return this user's Flow Session, creating an empty one when needed.
+
+    Creating the session does not execute the Flow Agent or generate an AI reply.
+    The first actual chat question will use this same session and append its run.
+    """
+    if not flow_supported():
+        return {"disabled": True}
+    profile_id = (profile_id or "").strip()
+    if not profile_id:
+        frappe.throw("Select an AI bot to open in Flow.")
+
+    _validate_chat_scope(channel, chat_topic)
+    _validate_sub_channel_scope(channel, sub_channel)
+    channel_doc = frappe.get_doc("ClefinCode Chat Channel", channel)
+    current_user = _assert_chat_scope_membership_for_flow(channel_doc, sub_channel)
+
+    if existing_session:
+        allowed = get_chat_flow_sessions(channel, sub_channel, chat_topic)["bots"]
+        if not any(bot["profile_id"] == profile_id and bot["session_name"] == existing_session
+                   for bot in allowed):
+            frappe.throw("This Flow Session is not available in the current chat scope.", exc=frappe.PermissionError)
+        session = frappe.get_doc("Flow Session", existing_session)
+        session.check_permission("read")
+        if session.owner != current_user:
+            frappe.throw("Flow Session owner mismatch.", exc=frappe.PermissionError)
+        if session.source == "Trigger":
+            session.source = "Manual"
+            session.save(ignore_permissions=True)
+            session.set_approval_mode("Auto")
+        return {"session_name": session.name, "created": False, "profile_id": profile_id}
+
+    # Rebuild the eligible membership set on the server. Never trust a profile_id
+    # supplied by the browser without confirming that this bot belongs to scope.
+    candidate_rows = []
+    if sub_channel:
+        candidate_rows.extend(
+            row for row in (channel_doc.contributors or [])
+            if _contributor_matches_thread(row, channel, sub_channel)
+        )
+        candidate_rows.extend(
+            row for row in (channel_doc.members or [])
+            if getattr(row, "platform", None) == "Chat"
+            and not cint(getattr(row, "is_removed", 0))
+        )
+    else:
+        candidate_rows.extend(
+            row for row in (channel_doc.members or [])
+            if getattr(row, "platform", None) == "Chat"
+            and not cint(getattr(row, "is_removed", 0))
+        )
+        candidate_rows.extend(
+            row for row in (channel_doc.contributors or [])
+            if _contributor_matches_thread(row, channel, None)
+        )
+
+    matching_membership = next(
+        (row for row in candidate_rows if getattr(row, "profile_id", None) == profile_id),
+        None,
+    )
+    if not matching_membership:
+        frappe.throw("This AI bot is not available in the current chat scope.", exc=frappe.PermissionError)
+    if getattr(matching_membership, "flow_added_by", None) != current_user:
+        frappe.throw("Only the user who added this AI bot can open its Flow workspace.", exc=frappe.PermissionError)
+
+    profile = frappe.get_doc("ClefinCode Chat Profile", profile_id)
+    if not cint(profile.is_ai_bot) or not profile.flow_agent:
+        frappe.throw("This Chat Profile is not connected to a Flow Agent.")
+
+    flow_agent_name = (profile.flow_agent or "").strip()
+    if not frappe.db.exists("Flow Agent", flow_agent_name):
+        frappe.throw(f"Flow Agent '{flow_agent_name}' does not exist.")
+    if not frappe.db.get_value("Flow Agent", flow_agent_name, "enabled"):
+        frappe.throw(f"Flow Agent '{flow_agent_name}' is disabled.")
+    frappe.has_permission("Flow Agent", "read", flow_agent_name, throw=True)
+
+    # Keep this identity identical to call_flow_agent(). Contributor join time
+    # is intentionally not part of it, so a re-added bot reopens its old Flow.
+    is_contributor = _is_flow_contributor_membership(matching_membership)
+    conversation_scope = _chat_flow_conversation_scope(
+        channel, sub_channel, chat_topic, profile.name, matching_membership,
+        is_contributor=is_contributor,
+    )
+    role_label = "Contributor" if is_contributor else "Member"
+    session_title, _scope_key = _flow_chat_session_title(
+        channel_doc, profile, conversation_scope, role_label,
+    )
+
+    session_name, session_title = _find_chat_flow_session(
+        channel_doc, profile, conversation_scope, role_label,
+    )
+    if not session_name and is_contributor:
+        session_name = _migrate_previous_contributor_flow_session(
+            channel_doc, channel, sub_channel, chat_topic, profile,
+            current_user, session_title, flow_agent_name,
+        )
+
+    created = False
+    if session_name:
+        session = frappe.get_doc("Flow Session", session_name)
+        session.check_permission("read")
+
+        # Older versions created these chat sessions as Trigger sessions.
+        # Trigger sessions are hidden from the normal Flow chat experience
+        # and force Auto-approve. Convert this user's legacy chat session to
+        # a regular interactive Flow conversation before opening it.
+        if session.source == "Trigger":
+            session.source = "Manual"
+            session.save(ignore_permissions=True)
+            session.set_approval_mode("Auto")
+    else:
+        from frappe.flow.lib.session import new_session
+        # This is a user-facing Flow conversation, not a background trigger.
+        # Manual sessions appear in the normal Flow chat UI and use its
+        # interactive approval behavior.
+        session = new_session(
+            flow_agent_name,
+            title=session_title,
+            source="Manual",
+            approval_mode="Auto",
+        )
+        created = True
+
+    if session.owner != current_user:
+        frappe.throw(
+            "Flow Session owner does not match the authenticated Chat user.",
+            exc=frappe.PermissionError,
+        )
+
+    return {
+        "session_name": session.name,
+        "created": created,
+        "profile_id": profile.name,
+        "label": profile.full_name or profile.name,
+        "flow_agent": flow_agent_name,
+    }
+
+
+@frappe.whitelist()
+def get_flow_ai_bots_for_message(chat_message_name):
+    """List Flow bots that the authenticated author can manually trigger."""
+    if not flow_supported():
+        return {"bots": []}
+    if not frappe.db.exists("ClefinCode Chat Message", chat_message_name):
+        frappe.throw("Chat message not found.")
+
+    msg = frappe.get_doc("ClefinCode Chat Message", chat_message_name)
+    if cint(getattr(msg, "is_deleted", 0)) or msg.message_type == "information":
+        return {"bots": []}
+
+    channel_doc = frappe.get_doc("ClefinCode Chat Channel", msg.chat_channel)
+    _assert_flow_message_sender_and_membership(msg, channel_doc)
+    return {"bots": _get_flow_bot_candidates_for_message(channel_doc, msg) if _manual_ai_latest_matches(msg) else []}
+
+
+@frappe.whitelist()
+def trigger_flow_ai_reply(chat_message_name, bot_profile_id):
+    """Queue a Flow-backed AI reply only after the message author clicks the UI action."""
+    if not flow_supported():
+        return {"queued": False, "disabled": True}
+    if not frappe.db.exists("ClefinCode Chat Message", chat_message_name):
+        frappe.throw("Chat message not found.")
+
+    msg = frappe.get_doc("ClefinCode Chat Message", chat_message_name)
+    if (
+        cint(getattr(msg, "is_deleted", 0))
+        or msg.message_type == "information"
+        or cint(getattr(msg, "ai_reply_deferred", 0))
+        or _is_invitation_only_message(msg)
+    ):
+        frappe.throw("This message cannot trigger an AI response.")
+
+    channel_doc = frappe.get_doc("ClefinCode Chat Channel", msg.chat_channel)
+    execution_user = _assert_flow_message_sender_and_membership(msg, channel_doc)
+
+    if not _manual_ai_latest_matches(msg):
+        return {"queued": False, "already_replied": True}
+
+    eligible_bots = _get_flow_bot_candidates_for_message(channel_doc, msg)
+    selected = next(
+        (bot for bot in eligible_bots if bot["profile_id"] == bot_profile_id),
+        None,
+    )
+    if not selected:
+        if _ai_reply_already_exists(msg, bot_profile_id):
+            return {"queued": False, "already_replied": True}
+        frappe.throw(
+            "The selected Flow bot is no longer available in this channel.",
+            exc=frappe.PermissionError,
+        )
+
+    return _enqueue_flow_reply(msg, channel_doc, selected, execution_user, trigger="manual")
+
+
+def _enqueue_flow_reply(msg, channel_doc, selected, execution_user, trigger="manual"):
+    """Queue a Flow reply as the bot owner while preserving the human sender.
+
+    The message author is validated separately. The RQ job's authenticated
+    user is deliberately set to the persisted bot owner so Flow Session.owner
+    and Flow tool callbacks use the bot owner's normal Frappe permissions.
+    """
+    if not flow_supported():
+        return {"queued": False, "disabled": True}
+    bot_profile_id = selected["profile_id"]
+    flow_agent_name = selected["flow_agent"]
+    bot_owner = (selected.get("execution_owner") or "").strip()
+    if trigger != "manual" or bot_owner != frappe.session.user:
+        frappe.throw("Only the user who added this AI bot can request a response manually.", exc=frappe.PermissionError)
+    if execution_user != bot_owner:
+        frappe.throw("Invalid AI execution user.", exc=frappe.PermissionError)
+    _assert_flow_message_sender_and_membership(msg, channel_doc)
+    message_sender = _verify_flow_message_sender(msg, channel_doc, getattr(msg, "sender_email", None))
+
+    if not bot_owner or bot_owner in ("Guest", "Administrator"):
+        frappe.throw("This AI bot has no valid human execution owner. Remove and add it again.", exc=frappe.PermissionError)
+    owner_info = frappe.db.get_value("User", bot_owner, ["enabled", "user_type"], as_dict=True)
+    if not owner_info or not cint(owner_info.enabled) or owner_info.user_type != "System User":
+        frappe.throw("The user who added this AI bot must be an enabled System User.", exc=frappe.PermissionError)
+
+    if flow_agent_name:
+        if not frappe.db.exists("Flow Agent", flow_agent_name):
+            frappe.throw(f"Flow Agent '{flow_agent_name}' does not exist.")
+        if not frappe.db.get_value("Flow Agent", flow_agent_name, "enabled"):
+            frappe.throw(f"Flow Agent '{flow_agent_name}' is disabled.")
+
+        previous_user = frappe.session.user
+        try:
+            frappe.set_user(bot_owner)
+            frappe.has_permission("Flow Agent", "read", flow_agent_name, throw=True)
+            model_name = frappe.db.get_value("Flow Agent", flow_agent_name, "model")
+            if model_name:
+                frappe.has_permission("Flow Model", "read", model_name, throw=True)
+        finally:
+            frappe.set_user(previous_user)
+
+    if _ai_reply_already_exists(msg, bot_profile_id):
+        return {"queued": False, "already_replied": True}
+
+    is_contributor = bool(selected["is_contributor"])
+    job_id = f"cc_ai_manual_reply::{msg.name}::{bot_profile_id}"
+    _set_ai_state(msg.name, bot_profile_id, "queued", error=None)
+    _publish_ai_status(channel_doc, msg, bot_profile_id, "queued", bot_name=selected.get("label"))
+
+    # Frappe's background job records the current session user as job.user.
+    # Set it to the explicitly delegated owner for the duration of enqueue only.
+    previous_user = frappe.session.user
+    try:
+        frappe.set_user(bot_owner)
+        frappe.enqueue(
+            AI_REPLY_JOB,
+            queue="default",
+            timeout=900,
+            enqueue_after_commit=True,
+            job_id=job_id,
+            deduplicate=True,
+            chat_message_name=msg.name,
+            bot_profile_id=bot_profile_id,
+            is_contributor=is_contributor,
+            execution_user=bot_owner,
+            message_sender=message_sender,
+            manual_request=True,
+        )
+    finally:
+        frappe.set_user(previous_user)
+
+    log_ai_event(
+        "ai_manual_queued" if trigger == "manual" else "ai_auto_queued",
+        chat_message=msg.name,
+        chat_channel=channel_doc.name,
+        bot_profile=bot_profile_id,
+        flow_agent=flow_agent_name,
+        execution_user=bot_owner,
+        message_sender=message_sender,
+    )
+    return {"queued": True, "bot_profile_id": bot_profile_id, "execution_owner": bot_owner}
+
+
+def _queue_ai_replies_for_message(channel_doc, msg):
+    """Automatic replies are disabled, including after voice transcription."""
+    return
+
+
+def _friendly_ai_error(exc):
+    """Short, safe explanation for the chat UI (full details stay in Error Log)."""
+    if isinstance(exc, frappe.PermissionError):
+        return _("You don't have permission to use this AI assistant.")
+    text = str(exc or "").lower()
+    if "did not finish" in text or "timed out" in text:
+        return _("The assistant took too long to answer.")
+    if "disabled" in text or "does not exist" in text:
+        return _("This AI assistant is currently unavailable.")
+    return _("The assistant couldn't complete this request.")
+
+
+def process_ai_reply_for_message(
+    chat_message_name, bot_profile_id, is_contributor=False,
+    execution_user=None, message_sender=None, manual_request=False,
+):
+    """Run a bot reply under the human user who originally added that bot.
+
+    The queued sender is checked against the persisted message. The execution
+    owner is always re-read from the bot membership row, never trusted from the
+    queue payload. This is the explicit group-level delegation configured when
+    add_flow_bot_to_group() writes flow_added_by.
+    """
+    if not flow_supported():
+        return
+    if not manual_request:
+        _set_ai_state(chat_message_name, bot_profile_id, None)
+        return
+    previous_user = frappe.session.user
+    if not frappe.db.exists("ClefinCode Chat Message", chat_message_name):
+        return
+    msg = frappe.get_doc("ClefinCode Chat Message", chat_message_name)
+    if (cint(getattr(msg, "is_deleted", 0)) or msg.message_type == "information"
+            or cint(getattr(msg, "ai_reply_deferred", 0))
+            or _is_invitation_only_message(msg)):
+        return
+    channel = frappe.get_doc("ClefinCode Chat Channel", msg.chat_channel)
+    stored_sender = (getattr(msg, "sender_email", None) or message_sender or "").strip()
+    if not stored_sender or (message_sender and message_sender != stored_sender):
+        frappe.throw("The queued Chat message sender could not be verified.", exc=frappe.PermissionError)
+
+    # Validate the persisted message author and their channel membership.
+    # This is intentionally independent from the bot owner's execution identity.
+    _verify_flow_message_sender(msg, channel, stored_sender)
+
+    requested_is_contributor = bool(cint(is_contributor))
+    current_is_contributor, membership = _get_active_flow_bot_membership(
+        channel, bot_profile_id, getattr(msg, "sub_channel", None) or None
+    )
+    if not membership or current_is_contributor != requested_is_contributor:
+        log_ai_event("ai_skip", chat_message=msg.name, bot_profile=bot_profile_id,
+                     reason="bot_membership_changed")
+        return
+
+    # Membership history and response eligibility are separate concerns:
+    # Members can read old messages, but neither Members nor Contributors may
+    # trigger a response for a message created before this bot joined.
+    joined_at = getattr(membership, "flow_joined_at", None)
+    if not joined_at or frappe.utils.get_datetime(msg.creation) <= frappe.utils.get_datetime(joined_at):
+        _set_ai_state(msg.name, bot_profile_id, None)
+        return
+    bot_owner = (getattr(membership, "flow_added_by", None) or "").strip()
+    if not execution_user or execution_user != bot_owner or previous_user != bot_owner:
+        _set_ai_state(msg.name, bot_profile_id, None)
+        frappe.throw("Only the user who added this AI bot can request a response.", exc=frappe.PermissionError)
+    if not bot_owner or bot_owner in ("Guest", "Administrator"):
+        frappe.throw("The AI bot has no valid human execution owner.", exc=frappe.PermissionError)
+    if not frappe.db.exists("User", bot_owner) or not cint(frappe.db.get_value("User", bot_owner, "enabled")):
+        frappe.throw("The AI bot owner is disabled or no longer exists.", exc=frappe.PermissionError)
+    if execution_user and execution_user != bot_owner:
+        frappe.log_error(title="AI Flow owner payload mismatch",
+            message=f"Queued owner '{execution_user}' differs from persisted bot owner '{bot_owner}' for bot {bot_profile_id}.")
+        frappe.throw("The AI bot execution owner changed. Please retry.", exc=frappe.PermissionError)
+    _assert_flow_message_sender_and_membership(msg, channel)
+    if not _manual_ai_latest_matches(msg):
+        _set_ai_state(msg.name, bot_profile_id, None)
+        return
+
+    sender_profile_id = get_profile_id(stored_sender) or getattr(msg, "sender", None)
+    if not sender_profile_id:
+        log_ai_event("ai_skip", chat_message=msg.name, reason="sender_profile_missing")
+        return
+    lock_name = f"cc_ai_trigger:{frappe.local.site}:{chat_message_name}:{bot_profile_id}"
+    with _ai_redis_lock(lock_name, timeout=900, blocking_timeout=120):
+        if _ai_reply_already_exists(msg, bot_profile_id):
+            log_ai_event("ai_skip", chat_message=msg.name, bot_profile=bot_profile_id,
+                         chat_topic=msg.chat_topic, reason="reply_already_exists")
+            return
+        try:
+            # Flow creates/loads its Session and executes its tools as this user.
+            frappe.set_user(bot_owner)
+            process_ai_reply_job(
+                membership, sender_profile_id, channel.name, msg,
+                is_contributor=is_contributor, raise_on_error=True,
+                execution_user=bot_owner,
+            )
+        finally:
+            frappe.set_user(previous_user)
+
+
+@frappe.whitelist()
+def send(content, user, room , email, send_date = None , is_first_message = 0,is_forwarded=0, attachment = None , sub_channel = None , is_link = None , is_media = None , is_document = None, is_voice_clip = None , file_id = None , message_type = "" , message_template_type= "", only_receive_by = None , id_message_local_from_app = None , id_channel_local_from_app = None , chat_topic = None, is_screenshot = 0,reply_to_message_name=None,forwarded_from=None,whatsapp_message_id=None,override_variables=None, defer_ai_reply=0 ):
     
     try:
         if chat_topic:
@@ -1471,6 +2590,11 @@ def send(content, user, room , email, send_date = None , is_first_message = 0,is
                 "send_date" : send_date,
                 "message_type" : message_type,
                 "message_template_type": message_template_type,
+                # The client flag is not authoritative. A mention-only
+                # contributor invitation must never become an AI turn.
+                "ai_reply_deferred": int(
+                    bool(cint(defer_ai_reply) or _is_invitation_only_content(content))
+                ),
                 "only_receive_by" : only_receive_by,
                 "reply_to_message":reply_to_message_name,
                 "is_forwarded":is_forwarded,
@@ -1559,7 +2683,9 @@ def send(content, user, room , email, send_date = None , is_first_message = 0,is
         
         last_responder_user = channel_doc.last_responder_user
         if channel_doc.type == "Group":
-            channel_doc.last_responder_user = get_profile_id(email)
+            # Flow bots post with their Chat Profile ID and intentionally have
+            # no User/email identity. Preserve the profile as last responder.
+            channel_doc.last_responder_user = get_profile_id(email) if email else user
             for member in channel_doc.members:
                 if member.is_removed == 0:
                     member.channel_last_message_number+=1
@@ -1618,7 +2744,13 @@ def send(content, user, room , email, send_date = None , is_first_message = 0,is
         # A new, already-transcribed forwarded voice message can trigger the
         # destination channel's bot immediately; newly recorded voice clips
         # continue to trigger bots from the transcription worker.
-        if ((not cint(new_message.is_voice_clip) or reused_voice_transcript)
+        if cint(defer_ai_reply):
+            log_ai_event(
+                "ai_auto_skip", chat_message=new_message.name,
+                chat_channel=room, sub_channel=sub_channel,
+                reason="deferred_for_contributor_invitation",
+            )
+        elif ((not cint(new_message.is_voice_clip) or reused_voice_transcript)
                 and not only_receive_by and channel_doc.type != "Guest"):
             try:
                 _queue_ai_replies_for_message(channel_doc, new_message)
@@ -1637,7 +2769,7 @@ def send(content, user, room , email, send_date = None , is_first_message = 0,is
             "room_name" : room_name ,
             "last_message" : display_content ,
             "room_type" : channel_doc.type,
-            "contact_name" : get_contact_full_name(channel_doc.members[1].user) if channel_doc.type != "Guest" else "Guest" ,        
+            "contact_name" : (get_contact_full_name(channel_doc.members[1].user) or "") if channel_doc.type != "Guest" and len(channel_doc.members) > 1 and channel_doc.members[1].user else ("Guest" if channel_doc.type == "Guest" else "") ,
             "file_id" : file_id,
             "is_media" : is_media ,
             "is_document": is_document,
@@ -1738,7 +2870,9 @@ def send(content, user, room , email, send_date = None , is_first_message = 0,is
             
          
             for member in channel_doc.members:
-                if member.is_removed == 0 and member.platform == "Chat":
+                if member.is_removed == 0 and member.platform == "Chat" and member.user:
+                    # Profile-only AI bot memberships are not Frappe Users and
+                    # must never be used as realtime/notification recipients.
                     if share_everyone == 0: share_doctype("ClefinCode Chat Message", new_message.name, member.user)
                     results["room"] = room
                     results["send_date"] = convert_utc_to_user_timezone(send_date, get_user_timezone(member.user)["results"][0]["time_zone"])
@@ -1775,7 +2909,7 @@ def send(content, user, room , email, send_date = None , is_first_message = 0,is
         
             for contributor in channel_doc.contributors:
                 bot_thread = (getattr(contributor, "channel", None) or "").strip()
-                if int(contributor.active or 0) == 1 and contributor.platform == "Chat" and (
+                if int(contributor.active or 0) == 1 and contributor.platform == "Chat" and contributor.user and (
                     not sub_channel or bot_thread == sub_channel
                 ):
                     if share_everyone == 0: share_doctype("ClefinCode Chat Message", new_message.name, contributor.user)
@@ -2297,32 +3431,18 @@ def update_sub_channel_for_last_message(user , user_email , mentioned_users_emai
     # frappe.db.set_value("ClefinCode Chat Channel" , chat_room , "last_message" , content)
     # frappe.db.set_value("ClefinCode Chat Channel" , last_active_sub_channel , "last_message" , content)
     
-    # A contributor message is sometimes first saved without sub_channel.
-    # Detect that transition so it can trigger the AI exactly once.
-    previous_sub_channel = frappe.db.get_value(
-        "ClefinCode Chat Message", last_chat_space_message, "sub_channel"
+    # The invitation message is first saved in the parent channel, then moved
+    # into the new contributor thread after the user confirms the invitation.
+    # Keep ai_reply_deferred unchanged. This is the original @mention
+    # invitation message, not a new user question; assigning it to the new
+    # contributor thread must not make it eligible for an AI response.
+    frappe.db.set_value(
+        "ClefinCode Chat Message",
+        last_chat_space_message,
+        "sub_channel",
+        last_active_sub_channel,
+        update_modified=False,
     )
-    frappe.db.set_value("ClefinCode Chat Message" , last_chat_space_message , "sub_channel" , last_active_sub_channel , update_modified=False)
-
-    # Queue AFTER COMMIT so the worker sees the updated message. When the
-    # message already had a sub-channel, send() handled the AI synchronously.
-    if not previous_sub_channel and last_active_sub_channel:
-        log_ai_event(
-            "ai_late_subchannel_assignment", chat_message=last_chat_space_message,
-            chat_channel=chat_room, sub_channel=last_active_sub_channel,
-        )
-        try:
-            frappe.enqueue(
-                "clefincode_chat.clefincode_chat.doctype.clefincode_chat_message.clefincode_chat_message.process_ai_reply_job",
-                queue="short", timeout=600, enqueue_after_commit=True,
-                chat_message_name=last_chat_space_message,
-            )
-            log_ai_event("ai_queued_after_subchannel_assignment",
-                         chat_message=last_chat_space_message,
-                         sub_channel=last_active_sub_channel)
-        except Exception:
-            frappe.log_error(title="Contributor AI queue failed",
-                             message=frappe.get_traceback())
 
     last_message_number = frappe.db.get_value("ClefinCode Chat Channel" , last_active_sub_channel , "last_message_number")
     frappe.db.set_value("ClefinCode Chat Channel" , last_active_sub_channel , "last_message_number" , last_message_number+1)    
@@ -2504,110 +3624,260 @@ def set_group_name(room, newname, last_active_sub_channel = None):
     return {"results" : [{"room_new_name" : newname}]}
 # ========================================================================================== 
 @frappe.whitelist()
-def add_group_member(new_members ,room , last_active_sub_channel = None):
-    parent = frappe.get_doc("ClefinCode Chat Channel",room)
-    previous_messages = frappe.get_all("ClefinCode Chat Message" , {"chat_channel" : room} , "name")
-    for member in json.loads(new_members):
-        old_member=frappe.get_all("ClefinCode Chat Channel User", 
-        filters = {"parent": room,"user": member["email"]}, 
-        fields = ['name','user','is_removed'])
-        if old_member and old_member[0].is_removed == 1:
-            frappe.db.set_value('ClefinCode Chat Channel User', old_member[0].name, 'is_removed', 0)
-            frappe.db.set_value('ClefinCode Chat Channel User', old_member[0].name, 'remove_date', None)
-            frappe.db.set_value('ClefinCode Chat Channel User', old_member[0].name, 'channel_last_message_number', parent.last_message_number)
-            # frappe.db.set_value('ClefinCode Chat Channel User', old_member[0].name, 'last_message_read', parent.last_message_number)
-        else:
-            # it must get the new version of parent if we added multiple members, at least one of them was old member
-            parent = frappe.get_doc("ClefinCode Chat Channel",room)
-            parent.append('members', {"profile_id": get_profile_id(member["email"]), 'user': member["email"] , "platform" : member["platform"] , "platform_profile": member.get("platform_profile"), "platform_gateway": member.get("platform_gateway") , "channel_last_message_number" : parent.last_message_number ,"last_message_read" : parent.last_message_number})
-            share_doctype("ClefinCode Chat Channel", room, member["email"])
-            for msg in previous_messages:
-                share_doctype("ClefinCode Chat Message", msg.name, member["email"])
-            parent.save(ignore_permissions = True)
-            frappe.db.commit()    
-    
-    results = {
-        "channel" : room,
-        "added_user_email" : json.loads(new_members),
-        "realtime_type": "add_group_member"
-    }
+def add_group_member(new_members, room, last_active_sub_channel=None):
+    """Add ordinary users or Flow AI Chat Profiles through the standard Add Members UI."""
+    members_to_add = json.loads(new_members) if isinstance(new_members, str) else (new_members or [])
+    parent = frappe.get_doc("ClefinCode Chat Channel", room)
+    previous_messages = frappe.get_all(
+        "ClefinCode Chat Message", {"chat_channel": room}, "name"
+    )
+    current_user = frappe.session.user
 
-    results_for_mobile_app = {
-        "channel" : room,
-        "realtime_type": "add_group_member"
+    for member in members_to_add:
+        contact_email = (member.get("email") or "").strip()
+        profile_id = member.get("profile_id") or get_profile_id(contact_email)
+        flow_fields = _flow_bot_membership_fields(profile_id)
+        is_flow_bot = bool(flow_fields)
+
+        parent.reload()
+        existing = next(
+            (row for row in (parent.members or []) if getattr(row, "profile_id", None) == profile_id),
+            None,
+        ) if is_flow_bot else None
+
+        if is_flow_bot:
+            if existing and not cint(getattr(existing, "is_removed", 0)):
+                continue
+            values = {
+                "profile_id": profile_id,
+                "user": None,
+                "platform": "Chat",
+                "active": 1,
+                "is_removed": 0,
+                "is_admin": 0,
+                "channel_last_message_number": cint(parent.last_message_number or 0),
+                "last_message_read": cint(parent.last_message_number or 0),
+                **flow_fields,
+            }
+            if existing:
+                for fieldname, value in values.items():
+                    existing.set(fieldname, value)
+            else:
+                parent.append("members", values)
+            parent.save(ignore_permissions=True)
+            frappe.db.commit()
+            # Flow obtains channel history from the authorized Chat scope; a
+            # synthetic profile identifier must never be shared as a Frappe User.
+            continue
+
+        old_member = frappe.get_all(
+            "ClefinCode Chat Channel User",
+            filters={"parent": room, "user": contact_email},
+            fields=["name", "user", "is_removed"],
+        )
+        if old_member and cint(old_member[0].is_removed) == 1:
+            frappe.db.set_value("ClefinCode Chat Channel User", old_member[0].name, "is_removed", 0)
+            frappe.db.set_value("ClefinCode Chat Channel User", old_member[0].name, "remove_date", None)
+            frappe.db.set_value(
+                "ClefinCode Chat Channel User", old_member[0].name,
+                "channel_last_message_number", parent.last_message_number,
+            )
+        else:
+            parent.append("members", {
+                "profile_id": profile_id,
+                "user": contact_email,
+                "platform": member.get("platform") or "Chat",
+                "platform_profile": member.get("platform_profile"),
+                "platform_gateway": member.get("platform_gateway"),
+                "channel_last_message_number": parent.last_message_number,
+                "last_message_read": parent.last_message_number,
+            })
+            share_doctype("ClefinCode Chat Channel", room, contact_email)
+            for msg in previous_messages:
+                share_doctype("ClefinCode Chat Message", msg.name, contact_email)
+            parent.save(ignore_permissions=True)
+            frappe.db.commit()
+    parent.reload()
+
+    results = {
+        "channel": room,
+        "added_user_email": members_to_add,
+        "realtime_type": "add_group_member",
     }
+    results_for_mobile_app = {"channel": room, "realtime_type": "add_group_member"}
 
     notification_title = get_room_name(room, "Group")
     for member in parent.members:
-        if member.platform == "Chat":
+        if member.platform == "Chat" and member.user:
             results["room"] = room
             results_for_mobile_app["room"] = room
             results["target_user"] = member.user
-            frappe.publish_realtime(event= room, message=results, user= member.user)
-            frappe.publish_realtime(event= "add_group_member", message=results, user= member.user)
-            # frappe.publish_realtime(event="receive_message", message=results, user= member.user)
-            send_notification(member.user , results_for_mobile_app, "add_group_member", notification_title)       
+            frappe.publish_realtime(event=room, message=results, user=member.user)
+            frappe.publish_realtime(event="add_group_member", message=results, user=member.user)
+            send_notification(member.user, results_for_mobile_app, "add_group_member", notification_title)
 
-    if last_active_sub_channel:  
-        notification_title2 = get_room_name(room, "Contributor") 
-        for contributor in parent.contributors:
-            if contributor.active == 1 and contributor.platform == "Chat":
-                results["parent_channel"] = room
-                results["room"] = last_active_sub_channel
-                results_for_mobile_app["parent_channel"] = room
-                results_for_mobile_app["room"] = last_active_sub_channel                
-                results["target_user"] = contributor.user
-                frappe.publish_realtime(event= last_active_sub_channel, message=results, user= contributor.user)
-                frappe.publish_realtime(event= "add_group_member", message=results, user= contributor.user)
-                # frappe.publish_realtime(event="receive_message", message=results, user= contributor.user)
-                send_notification(contributor.user , results_for_mobile_app, "add_group_member", notification_title2)
-
-    return {"results" : [{"new_members" : new_members}]}
-# ==========================================================================================
-@frappe.whitelist()
-def remove_group_member(email, room , last_active_sub_channel = None):
-    remove_date = datetime.datetime.utcnow()
-    parent = frappe.get_doc("ClefinCode Chat Channel" , room)
-    old_member=frappe.get_all("ClefinCode Chat Channel User", 
-    filters = {"parent": room,"user": email  }, 
-    fields = ['name','is_admin'])
-    # is_removed = frappe.db.get_value('ClefinCode Chat Channel User', 'old_member.name', 'is_removed')
-    # frappe.db.set_value('ClefinCode Chat Channel User', old_member[0].name, 'is_admin', 0 , update_modified=True)
-    frappe.db.set_value('ClefinCode Chat Channel User', old_member[0].name, 'is_removed', 1)
-    frappe.db.set_value('ClefinCode Chat Channel User', old_member[0].name, 'remove_date', remove_date)
-    
-    results = {
-        "channel" : room,
-        "removed_user" : get_contact_full_name(email),
-        "removed_user_email" : email,
-        "remove_date" : remove_date,
-        "realtime_type": "remove_group_member"
-    }
-
-    notification_title1 = get_room_name(room, "Group")
-    for member in parent.members:
-        if member.is_removed == 0 and member.platform == "Chat":
-            results["target_user"] = member.user
-            # results["remove_date"] = convert_utc_to_user_timezone(remove_date, get_user_timezone(member.user)["results"][0]["time_zone"])
-            # results["time_zone"] = get_user_timezone(member.user)["results"][0]["time_zone"]
-            frappe.publish_realtime(event= room, message=results, user= member.user)
-            frappe.publish_realtime(event= "remove_group_member", message=results, user= member.user)
-            # frappe.publish_realtime(event="receive_message", message=results, user= member.user)
-            send_notification(member.user , results, "remove_group_member", notification_title1)
-        
     if last_active_sub_channel:
         notification_title2 = get_room_name(room, "Contributor")
         for contributor in parent.contributors:
-            if contributor.active == 1 and contributor.platform == "Chat":
+            if contributor.active == 1 and contributor.platform == "Chat" and contributor.user:
+                results["parent_channel"] = room
+                results["room"] = last_active_sub_channel
+                results_for_mobile_app["parent_channel"] = room
+                results_for_mobile_app["room"] = last_active_sub_channel
                 results["target_user"] = contributor.user
-                # results["remove_date"] = convert_utc_to_user_timezone(remove_date, get_user_timezone(contributor.user)["results"][0]["time_zone"])
-                # results["time_zone"] = get_user_timezone(contributor.user)["results"][0]["time_zone"]
-                frappe.publish_realtime(event= last_active_sub_channel, message=results, user= contributor.user)
-                frappe.publish_realtime(event= "remove_group_member", message=results, user= contributor.user)
-                # frappe.publish_realtime(event="receive_message", message=results, user= contributor.user)
-                send_notification(contributor.user , results, "remove_group_member", notification_title2)
-    
-    return {"results" : [{"email" : email}]}
+                frappe.publish_realtime(event=last_active_sub_channel, message=results, user=contributor.user)
+                frappe.publish_realtime(event="add_group_member", message=results, user=contributor.user)
+                send_notification(contributor.user, results_for_mobile_app, "add_group_member", notification_title2)
+
+    return {"results": [{"new_members": members_to_add}]}
+
+# ==========================================================================================
+@frappe.whitelist()
+def remove_group_member(email, room, last_active_sub_channel=None):
+    """Remove every matching group membership, including profile-only Flow bots.
+
+    Flow bots have no Frappe User identity, so the caller may pass either the
+    Chat Profile ID or a user email. Older versions could also leave duplicate
+    membership rows; all matching rows must be disabled or the bot remains in
+    Group Info and continues to appear in Generate AI Response candidates.
+    """
+    if not room or not email:
+        frappe.throw(_("Both room and participant are required."))
+
+    remove_date = frappe.utils.now_datetime()
+    parent = frappe.get_doc("ClefinCode Chat Channel", room)
+
+    # Accept either the profile ID used by AI bots or the email used by humans.
+    identifiers = {str(email).strip()}
+    try:
+        resolved_profile = get_profile_id(str(email).strip())
+        if resolved_profile:
+            identifiers.add(resolved_profile)
+    except Exception:
+        pass
+
+    or_filters = []
+    for identifier in identifiers:
+        or_filters.extend([
+            {"user": identifier},
+            {"profile_id": identifier},
+        ])
+
+    # Deactivate ALL matching parent member rows (not just the first duplicate).
+    member_rows = frappe.get_all(
+        "ClefinCode Chat Channel User",
+        filters={"parent": room},
+        or_filters=or_filters,
+        fields=["name", "user", "profile_id", "is_removed"],
+        limit_page_length=0,
+    )
+    for row in member_rows:
+        frappe.db.set_value(
+            "ClefinCode Chat Channel User", row.name,
+            {"is_removed": 1, "remove_date": remove_date},
+            update_modified=False,
+        )
+
+    # Deactivate ALL matching contributor rows. This is the row set displayed
+    # by get_contributors() in Group Info.
+    contributor_rows = frappe.get_all(
+        "ClefinCode Chat Channel Contributor",
+        filters={"parent": room},
+        or_filters=or_filters,
+        fields=["name", "user", "profile_id", "channel", "active"],
+        limit_page_length=0,
+    )
+    for row in contributor_rows:
+        frappe.db.set_value(
+            "ClefinCode Chat Channel Contributor", row.name,
+            "active", 0,
+            update_modified=False,
+        )
+
+    # Also remove every duplicate membership row from each contributor thread.
+    thread_names = {
+        row.channel for row in contributor_rows
+        if row.channel and row.channel != room
+    }
+    if last_active_sub_channel and last_active_sub_channel != room:
+        thread_names.add(last_active_sub_channel)
+
+    thread_member_rows = []
+    if thread_names:
+        thread_member_rows = frappe.get_all(
+            "ClefinCode Chat Channel User",
+            filters={"parent": ["in", list(thread_names)]},
+            or_filters=or_filters,
+            fields=["name", "parent", "user", "profile_id"],
+            limit_page_length=0,
+        )
+        for row in thread_member_rows:
+            frappe.db.set_value(
+                "ClefinCode Chat Channel User", row.name,
+                {"is_removed": 1, "remove_date": remove_date},
+                update_modified=False,
+            )
+
+    removed = bool(member_rows or contributor_rows or thread_member_rows)
+    if not removed:
+        return {"results": [{"email": email, "removed": False, "already_removed": True}]}
+
+    # Resolve a display label without assuming the bot identifier is a User.
+    removed_user_name = str(email)
+    profile_id = next(
+        (identifier for identifier in identifiers
+         if frappe.db.exists("ClefinCode Chat Profile", identifier)),
+        None,
+    )
+    if profile_id:
+        removed_user_name = (
+            frappe.db.get_value("ClefinCode Chat Profile", profile_id, "full_name")
+            or profile_id
+        )
+    else:
+        try:
+            removed_user_name = get_contact_full_name(str(email)) or str(email)
+        except Exception:
+            pass
+
+    frappe.db.commit()
+
+    results = {
+        "channel": room,
+        "removed_user": removed_user_name,
+        "removed_user_email": str(email),
+        "remove_date": remove_date,
+        "realtime_type": "remove_group_member",
+    }
+
+    # Notify remaining human group members so Group Info refreshes immediately.
+    notification_title = get_room_name(room, "Group")
+    for member in parent.members:
+        if (not cint(getattr(member, "is_removed", 0))
+                and getattr(member, "platform", None) == "Chat"
+                and getattr(member, "user", None)):
+            results["target_user"] = member.user
+            frappe.publish_realtime(event=room, message=results, user=member.user)
+            frappe.publish_realtime(event="remove_group_member", message=results, user=member.user)
+            send_notification(member.user, results, "remove_group_member", notification_title)
+
+    # Notify users still participating in the active contributor thread.
+    for contributor in parent.contributors:
+        if (cint(getattr(contributor, "active", 0))
+                and getattr(contributor, "platform", None) == "Chat"
+                and getattr(contributor, "user", None)):
+            results["target_user"] = contributor.user
+            event_room = getattr(contributor, "channel", None) or last_active_sub_channel or room
+            frappe.publish_realtime(event=event_room, message=results, user=contributor.user)
+            frappe.publish_realtime(event="remove_group_member", message=results, user=contributor.user)
+            send_notification(
+                contributor.user, results, "remove_group_member",
+                get_room_name(room, "Contributor"),
+            )
+
+    return {"results": [{"email": email, "removed": True}]}
+
+
 # ==========================================================================================
 @frappe.whitelist()
 def remove_group_member_and_assign_new_admin(email, room, new_admin_email, last_active_sub_channel = None):
@@ -2712,42 +3982,74 @@ def get_room_creator(room):
 #############################################################################################
 ######################################## Get Channel Info ###################################
 #############################################################################################
+def _chat_participant_details(row, first_name=False, role=None):
+    """Return a safe display identity for human and profile-only participants."""
+    profile_id = getattr(row, "profile_id", None)
+    user_id = getattr(row, "user", None)
+    profile = None
+    if profile_id:
+        profile = frappe.db.get_value(
+            "ClefinCode Chat Profile", profile_id,
+            ["full_name", "is_ai_bot"], as_dict=True,
+        )
+
+    is_ai_bot = bool(profile and cint(profile.is_ai_bot))
+    if is_ai_bot:
+        display_name = profile.full_name or profile_id
+    elif user_id:
+        display_name = (get_contact_first_name(user_id) if first_name
+                        else get_contact_full_name(user_id)) or user_id
+    else:
+        display_name = profile.full_name if profile else (profile_id or _("Unknown participant"))
+
+    # The legacy UI uses `email` as the participant identifier when removing
+    # a member. For profile-only bots this must be profile_id, never NULL.
+    return {
+        "profile_id": profile_id,
+        "name": display_name,
+        "email": user_id or profile_id,
+        "is_admin": cint(getattr(row, "is_admin", 0)),
+        "platform": getattr(row, "platform", None) or "Chat",
+        "is_ai_bot": is_ai_bot,
+        "participant_type": "AI Assistant" if is_ai_bot else "User",
+        "role": role,
+    }
+
+
 @frappe.whitelist()
 def get_chat_members(room):
     chat_members = []
-    channel_doc = frappe.get_doc("ClefinCode Chat Channel" , room)    
-
-    for user in channel_doc.members:
-        if user.is_removed == 0 and user.is_admin == 1:
-            chat_members.append({"profile_id" : user.profile_id , "name" : get_contact_full_name(user.user) , "email" : user.user, "is_admin":user.is_admin , "platform":user.platform})
-        elif user.is_removed == 0 and user.is_admin == 0:
-            chat_members.append({"profile_id" : user.profile_id , "name" : get_contact_full_name(user.user) , "email" : user.user, "is_admin":user.is_admin , "platform":user.platform})
-    
-    return {"results" : [{"chat_members" : chat_members}]}
+    channel_doc = frappe.get_doc("ClefinCode Chat Channel", room)
+    for row in channel_doc.members:
+        if not flow_supported() and getattr(row, "flow_joined_at", None):
+            continue
+        if not cint(getattr(row, "is_removed", 0)):
+            chat_members.append(_chat_participant_details(row, role="Member"))
+    return {"results": [{"chat_members": chat_members}]}
 # ==========================================================================================
 @frappe.whitelist()
 def get_contributors(room):
     contributors_list = []
-    channel_doc = frappe.get_doc("ClefinCode Chat Channel" , room)    
-
-    for user in channel_doc.contributors:
-        if user.active == 1:
-            contributors_list.append({"profile_id" : user.profile_id , "name" : get_contact_full_name(user.user) , "email" : user.user , "platform" : user.platform})
-    
-    return {"results" : [{"contributors" : contributors_list}]}
+    channel_doc = frappe.get_doc("ClefinCode Chat Channel", room)
+    for row in channel_doc.contributors:
+        if not flow_supported() and getattr(row, "flow_joined_at", None):
+            continue
+        if cint(getattr(row, "active", 0)):
+            contributors_list.append(_chat_participant_details(row, role="Contributor"))
+    return {"results": [{"contributors": contributors_list}]}
 # ==========================================================================================
 @frappe.whitelist()
-def get_sub_channel_members(room , user_email):
+def get_sub_channel_members(room, user_email):
     members_list = []
-    channel_doc = frappe.get_doc("ClefinCode Chat Channel" , room)    
-
-    for user in channel_doc.members:
-        if user.user == user_email:
+    channel_doc = frappe.get_doc("ClefinCode Chat Channel", room)
+    for row in channel_doc.members:
+        if not flow_supported() and getattr(row, "flow_joined_at", None):
             continue
-        if user.active == 1:
-            members_list.append({"profile_id" : user.profile_id, "name" : get_contact_first_name(user.user) , "email" : user.user , "platform" : user.platform})
-    
-    return {"results" : [{"contributors" : members_list}]}
+        if row.user == user_email:
+            continue
+        if cint(getattr(row, "active", 0)):
+            members_list.append(_chat_participant_details(row, first_name=True, role="Contributor"))
+    return {"results": [{"contributors": members_list}]}
 # ========================================================================================== 
 @frappe.whitelist()
 def get_room_in_common(email1,email2):
@@ -4255,6 +5557,7 @@ def get_contacts(user_email):
     INNER JOIN `tabContact` AS Contact ON Contact.name = ChatProfile.contact
     LEFT OUTER JOIN `tabUser` AS User ON User.name = Contact.user                     
     WHERE (User.enabled = 1 OR User.enabled IS NULL)
+    {"" if flow_supported() else "AND COALESCE(ChatProfile.flow_agent, '') = ''"}
     ORDER BY Contact.user DESC
     """, as_dict=True)
         
@@ -4296,6 +5599,7 @@ def get_contacts_for_website(user_email, limit=20, offset=0, search_text=None):
         INNER JOIN `tabContact` AS Contact ON Contact.name = ChatProfile.contact
         LEFT OUTER JOIN `tabUser` AS User ON User.name = Contact.user
         WHERE (User.enabled = 1 OR User.enabled IS NULL)
+    {"" if flow_supported() else "AND COALESCE(ChatProfile.flow_agent, '') = ''"}
         {search_condition}
         ORDER BY Contact.user DESC
     """, search_values,as_dict=True)
@@ -4345,7 +5649,8 @@ def get_contacts_for_new_group(user_email):
         ON Contact.name = ChatProfile.contact
     LEFT OUTER JOIN `tabUser` AS User
         ON User.name = Contact.user                     
-    WHERE (User.enabled = 1 OR User.enabled IS NULL) AND ContactDetails.contact_info <> %s
+    WHERE (User.enabled = 1 OR User.enabled IS NULL)
+    {"" if flow_supported() else "AND COALESCE(ChatProfile.flow_agent, '') = ''"} AND ContactDetails.contact_info <> %s
     AND ContactDetails.type = 'Chat'
     ORDER BY Contact.user DESC
     """ , (user_email) , as_dict = True)    
@@ -4376,16 +5681,22 @@ def get_contacts_for_adding_to_group(user_email , existing_members , existing_co
     SELECT DISTINCT ChatProfile.name AS profile_id, ChatProfile.full_name
     FROM `tabClefinCode Chat Profile` AS ChatProfile INNER JOIN `tabClefinCode Chat Profile Contact Details` AS ContactDetails 
         ON ContactDetails.parent = ChatProfile.name
-    INNER JOIN `tabContact` AS Contact
+    LEFT OUTER JOIN `tabContact` AS Contact
         ON Contact.name = ChatProfile.contact
     LEFT OUTER JOIN `tabUser` AS User
         ON User.name = Contact.user
-    WHERE (User.enabled = 1 OR User.enabled IS NULL)         
-    AND ContactDetails.verified = 1
+    WHERE (
+        ((User.enabled = 1 OR User.enabled IS NULL) AND ContactDetails.verified = 1)
+        OR (ChatProfile.is_ai_bot = 1 AND ChatProfile.is_deleted = 0 AND ChatProfile.flow_agent IS NOT NULL)
+    )
     AND ContactDetails.contact_info != %s
-    AND ContactDetails.type = 'Chat'   
+    AND ContactDetails.type = 'Chat'
     ORDER BY ChatProfile.creation DESC
     """
+    if not flow_supported():
+        contacts_query = contacts_query.replace(
+            "OR (ChatProfile.is_ai_bot = 1 AND ChatProfile.is_deleted = 0 AND ChatProfile.flow_agent IS NOT NULL)", ""
+        ).replace("AND ContactDetails.contact_info != %s", "AND COALESCE(ChatProfile.flow_agent, '') = '' AND ContactDetails.contact_info != %s")
     contacts_list = frappe.db.sql(contacts_query, (user_email,), as_dict=True)
    
     for contact in contacts_list:
@@ -5467,12 +6778,66 @@ def contributor_unread_messages(user_email , parent_channel):
     
     return user_unread_messages[0].user_unread_messages
 # ==========================================================================================  
-def disable_contributor(channel_doc , contributor):
-    for c in channel_doc.contributors:
-        if c.user == contributor and c.active == 1:
-            c.active = 0
-            break
-    channel_doc.save(ignore_permissions=True)
+def disable_contributor(channel_doc, contributor, sub_channel=None):
+    """Deactivate a contributor by either User email or Chat Profile ID.
+
+    Flow AI profiles deliberately have no Frappe User (`user` is NULL), so
+    matching only `c.user` leaves removed AI contributors active. Match both
+    identifiers and deactivate every duplicate membership row.
+    """
+    identifier = str(contributor or "").strip()
+    if not identifier:
+        return
+
+    profile_id = identifier
+    try:
+        profile_id = get_profile_id(identifier) or identifier
+    except Exception:
+        pass
+
+    changed = False
+    for row in (channel_doc.contributors or []):
+        if (
+            getattr(row, "user", None) in (identifier, profile_id)
+            or getattr(row, "profile_id", None) in (identifier, profile_id)
+        ) and cint(getattr(row, "active", 0)):
+            row.active = 0
+            changed = True
+
+    if changed:
+        channel_doc.save(ignore_permissions=True)
+
+    # A contributor bot may also have a child membership in the active thread.
+    # Disable it there as well, including legacy duplicate rows.
+    thread_names = set()
+    if sub_channel and sub_channel != channel_doc.name:
+        thread_names.add(sub_channel)
+    for row in (channel_doc.contributors or []):
+        if (
+            getattr(row, "user", None) in (identifier, profile_id)
+            or getattr(row, "profile_id", None) in (identifier, profile_id)
+        ) and getattr(row, "channel", None):
+            thread_names.add(row.channel)
+
+    if thread_names:
+        filters = {"parent": ["in", list(thread_names)]}
+        rows = frappe.get_all(
+            "ClefinCode Chat Channel User",
+            filters=filters,
+            or_filters=[
+                {"user": identifier}, {"user": profile_id},
+                {"profile_id": identifier}, {"profile_id": profile_id},
+            ],
+            fields=["name", "active", "is_removed"],
+            limit_page_length=0,
+        )
+        for member in rows:
+            frappe.db.set_value(
+                "ClefinCode Chat Channel User", member.name,
+                {"active": 0, "is_removed": 1,
+                 "remove_date": frappe.utils.now_datetime()},
+                update_modified=False,
+            )
 # ==========================================================================================
 @frappe.whitelist()
 def get_user_timezone(user_email):  
@@ -6065,18 +7430,10 @@ def disable_contributors( parent_channel , last_active_sub_channel = None , user
     frappe.db.sql(f"""UPDATE `tabClefinCode Chat Channel` SET chat_status = 'Closed' WHERE `name` = '{get_last_sub_channel(parent_channel)}'""")
     parent_channel_doc = frappe.get_doc("ClefinCode Chat Channel" , parent_channel)
 
-    user_to_remove_list_a =json.loads(user_to_remove_list)
-    for user_to_remove in user_to_remove_list_a :
-
-        for c in parent_channel_doc.contributors:
-             
-            if c.user == user_to_remove and c.active == 1:
-                c.active = 0
-                break
-        parent_channel_doc.save(ignore_permissions=True)
-        frappe.db.sql(f"""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = '{last_active_sub_channel}' AND user = '{user_to_remove}'""")
+    user_to_remove_list_a = json.loads(user_to_remove_list)
+    for user_to_remove in user_to_remove_list_a:
+        disable_contributor(parent_channel_doc, user_to_remove, last_active_sub_channel)
         frappe.db.commit()
-        parent_channel_doc.save(ignore_permissions=True)
     
         results = {
             "parent_channel" : parent_channel,
@@ -7092,11 +8449,212 @@ def upload_media_to_server(file_path):
     return f"{site_url}/files/{file_name}"
 #===============================================================================================
 
-def process_ai_reply_job(member, sender, channel, msg, is_contributor=False, raise_on_error=False):
-    """Reply as a member or contributor bot in the message's exact scope."""
+def _render_flow_suggestions_html(suggestions):
+    """Render follow-up questions as safe, clickable chat suggestion links."""
+    if not isinstance(suggestions, (list, tuple)):
+        return ""
+
+    links = []
+    seen = set()
+    for item in suggestions[:3]:
+        if not isinstance(item, str):
+            continue
+        question = " ".join(item.split()).strip()
+        if not question or question in seen:
+            continue
+        seen.add(question)
+        encoded_question = urllib.parse.quote(question, safe="")
+        safe_label = frappe.utils.escape_html(question)
+        links.append(
+            '<a class="cc-flow-suggestion" '
+            f'href="#cc-flow-suggestion:{encoded_question}" '
+            'role="button">'
+            f'{safe_label}</a>'
+        )
+
+    if not links:
+        return ""
+
+    return (
+        '<div class="cc-flow-suggestions" '
+        'aria-label="Suggested follow-up questions">'
+        '<div class="cc-flow-suggestions-list">'
+        + "".join(links)
+        + "</div></div>"
+    )
+
+
+def _build_flow_prompts(profile, history, msg, known_bot_profiles, channel_doc=None, sub_channel=None, summary_text=None):
+    """Build one clear Flow turn for a multi-participant Chat conversation.
+
+    Previous messages are context only. The latest Chat message is the turn to
+    answer. The Flow Agent must speak only as itself; it must never simulate,
+    invent, or write messages on behalf of other participants.
+
+    Returns (first_prompt, continuation_prompt). The first prompt includes the
+    conversation context for a newly-created Flow Session. The continuation
+    prompt contains only messages received since this bot last replied, with
+    the latest message clearly identified as the message to answer.
+    """
+    history = list(history or [])
+    known_bot_profiles = set(known_bot_profiles or [])
+
+    # Collect participant identities from both message history and the active
+    # membership of the current chat scope.
+    human_ids = {
+        row.get("sender") for row in history
+        if row.get("sender") and row.get("sender") not in known_bot_profiles
+    }
+    participant_ids = set(human_ids)
+    if channel_doc:
+        if sub_channel:
+            participant_scope = frappe.get_doc("ClefinCode Chat Channel", sub_channel)
+            participant_rows = participant_scope.members or []
+        else:
+            participant_rows = channel_doc.members or []
+
+        for participant in participant_rows:
+            participant_id = getattr(participant, "profile_id", None)
+            if not participant_id:
+                continue
+            if sub_channel and not cint(getattr(participant, "active", 0)):
+                continue
+            if not sub_channel and (
+                getattr(participant, "platform", None) != "Chat"
+                or cint(getattr(participant, "is_removed", 0))
+            ):
+                continue
+            participant_ids.add(participant_id)
+
+    names = {}
+    ids = list(participant_ids | {
+        row.get("sender") for row in history if row.get("sender")
+    })
+    if ids:
+        for row in frappe.get_all(
+            "ClefinCode Chat Profile",
+            filters={"name": ["in", ids]},
+            fields=["name", "full_name", "is_ai_bot"],
+            limit_page_length=0,
+        ):
+            names[row.name] = row.full_name or row.name
+            if cint(row.is_ai_bot):
+                participant_ids.discard(row.name)
+
+    participant_names = sorted({
+        names.get(profile_id) or profile_id for profile_id in participant_ids
+    })
+
+    def turn(row):
+        """Format one stored Chat message with a stable speaker label."""
+        if not row:
+            return ""
+        if isinstance(row, dict):
+            data = row
+        else:
+            data = row.as_dict() if hasattr(row, "as_dict") else {}
+        if data.get("is_deleted") or data.get("message_type") == "information":
+            return ""
+        content = strip_html(data.get("content") or "").strip()
+        if not content:
+            return ""
+        sender = data.get("sender")
+        if sender == profile.name:
+            speaker = names.get(sender) or profile.full_name or "AI Assistant"
+        else:
+            speaker = names.get(sender) or sender or "Unknown participant"
+        return f"{speaker}: {content}"
+
+    # Split the messages into earlier conversation and the unhandled messages
+    # since this bot last replied. Stop at the message currently being handled.
+    before, pending = [], []
+    for row in history:
+        if row.get("sender") == profile.name:
+            before.extend(pending)
+            before.append(row)
+            pending = []
+        else:
+            pending.append(row)
+        if row.get("name") == msg.name:
+            break
+
+    # Use the exact triggering message as the final turn, even if the history
+    # query did not return it for an unexpected reason.
+    current_row = next(
+        (row for row in history if row.get("name") == msg.name),
+        msg.as_dict() if hasattr(msg, "as_dict") else {
+            "name": getattr(msg, "name", None),
+            "sender": getattr(msg, "sender", None),
+            "content": getattr(msg, "content", ""),
+            "message_type": getattr(msg, "message_type", None),
+            "is_deleted": getattr(msg, "is_deleted", 0),
+        },
+    )
+    current_turn = turn(current_row)
+    if not current_turn:
+        return "", ""
+
+    # Other pending messages are useful context, but must not be treated as
+    # separate dialogue turns for the AI to role-play.
+    pending_context = []
+    for row in pending:
+        if row.get("name") == msg.name:
+            continue
+        formatted = turn(row)
+        if formatted:
+            pending_context.append(formatted)
+
+    # Keep the visible Flow turn readable. Earlier messages are already
+    # present in an existing Flow session, so only send new turns there.
+    earlier = [text for text in (turn(row) for row in before) if text]
+    new_turns = pending_context + [current_turn]
+    # Flow persists the supplied prompt as a visible user message. Keep the
+    # transcript clean: internal context markers and assistant-only directives
+    # must not be appended to the user's message in the Flow conversation.
+    first_parts = []
+    if summary_text:
+        first_parts.append("Earlier conversation summary:\n" + summary_text)
+    first_parts.append("\n".join(earlier + new_turns))
+    continuation_parts = ["\n".join(new_turns)]
+    return "\n\n".join(first_parts), "\n\n".join(continuation_parts)
+
+
+def process_ai_reply_job(
+    member, sender, channel, msg, is_contributor=False, raise_on_error=False,
+    execution_user=None,
+):
+    """Reply as a member or contributor bot in the message's exact scope.
+
+    For Flow-backed bots, execution_user must be the authenticated user running
+    this request/job. Flow Session ownership then makes Flow tool callbacks run
+    with that user's ERPNext permissions.
+    """
+    if not flow_supported():
+        return
     import uuid
 
+    worker_user = frappe.session.user
+    execution_user = execution_user or worker_user
+    if execution_user != worker_user:
+        frappe.throw(
+            "Flow execution must use the authenticated Chat user's identity.",
+            exc=frappe.PermissionError,
+        )
+
     trace_id = uuid.uuid4().hex[:12]
+    status_ctx = {}  # filled once the bot is known; drives the live UI status
+
+    def _finish_status(state, detail=None):
+        """Publish the final UI state and clear/mark the cached bot state."""
+        if not status_ctx:
+            return
+        if state == "error":
+            _set_ai_state(msg.name, status_ctx["bot"], "failed", error=detail)
+        else:
+            _set_ai_state(msg.name, status_ctx["bot"], None)
+        _publish_ai_status(status_ctx["channel_doc"], msg, status_ctx["bot"], state,
+                           bot_name=status_ctx["label"], detail=detail)
+
     try:
         if msg.message_type == "information":
             log_ai_event("ai_skip", chat_message=msg.name, reason="information_message")
@@ -7122,10 +8680,12 @@ def process_ai_reply_job(member, sender, channel, msg, is_contributor=False, rai
                 )
                 return
             _validate_sub_channel_scope(channel, sub_channel)
-        elif sub_channel:
+        elif sub_channel and not cint(
+            frappe.db.get_value("ClefinCode Chat Profile", member.profile_id, "is_ai_bot")
+        ):
             log_ai_event(
                 "ai_skip", chat_message=msg.name,
-                reason="regular_member_bot_not_in_contributor_thread",
+                reason="non_ai_parent_member_not_allowed_in_contributor_thread",
                 sub_channel=sub_channel,
             )
             return
@@ -7136,44 +8696,92 @@ def process_ai_reply_job(member, sender, channel, msg, is_contributor=False, rai
                          reason="contributor_profile_not_ai_bot",
                          profile_id=profile.name)
             return
-        if not profile.ai_agent_profile:
-            log_ai_event("ai_skip", chat_message=msg.name,
-                         reason="bot_missing_ai_agent_profile",
-                         profile_id=profile.name)
-            frappe.log_error(
-                title="AI Bot Missing Agent Profile",
-                message=f"AI bot profile {profile.name} has no AI agent profile.",
-            )
-            return
-
-        ai_agent = frappe.get_doc("ClefinCode AI Agent Profile", profile.ai_agent_profile)
-        if (ai_agent.get("agent_purpose") or "AI Response") != "AI Response":
-            log_ai_event("ai_skip", chat_message=msg.name,
-                         reason="bot_selected_transcription_profile",
-                         bot_profile=profile.name, ai_agent=ai_agent.name)
-            frappe.log_error(title="AI Bot Wrong Agent Purpose",
-                             message=f"Bot '{profile.name}' needs an AI Response profile.")
-            return
+        flow_agent_name = (getattr(profile, "flow_agent", None) or "").strip()
+        ai_agent = None
+        status_ctx.update({
+            "bot": profile.name,
+            "label": profile.full_name or profile.name,
+            "channel_doc": frappe.get_doc("ClefinCode Chat Channel", channel),
+        })
+        if not flow_agent_name:
+            # Preserve the original provider-based path for legacy bots.
+            if not profile.ai_agent_profile:
+                log_ai_event("ai_skip", chat_message=msg.name,
+                             reason="bot_missing_ai_agent_profile",
+                             profile_id=profile.name)
+                frappe.log_error(
+                    title="AI Bot Missing Agent Profile",
+                    message=f"AI bot profile {profile.name} has no AI Agent Profile or Flow Agent.",
+                )
+                return
+            ai_agent = frappe.get_doc("ClefinCode AI Agent Profile", profile.ai_agent_profile)
+            if (ai_agent.get("agent_purpose") or "AI Response") != "AI Response":
+                log_ai_event("ai_skip", chat_message=msg.name,
+                             reason="bot_selected_transcription_profile",
+                             bot_profile=profile.name, ai_agent=ai_agent.name)
+                frappe.log_error(title="AI Bot Wrong Agent Purpose",
+                                 message=f"Bot '{profile.name}' needs an AI Response profile.")
+                return
+        else:
+            if not frappe.db.exists("Flow Agent", flow_agent_name):
+                frappe.throw(f"Flow Agent '{flow_agent_name}' selected in Chat Profile '{profile.name}' does not exist.")
+            if not frappe.db.get_value("Flow Agent", flow_agent_name, "enabled"):
+                frappe.throw(f"Flow Agent '{flow_agent_name}' is disabled.")
         chat_topic = getattr(msg, "chat_topic", None) or None
         _validate_chat_scope(channel, chat_topic)
 
         system_prompt = getattr(profile, "instruction", None) or ""
-        extra_instruction = (
-            "You are a helpful AI assistant. "
-            "Respond directly to the user's message, without repeating "
-            "'user says:' or '[sender] says:'. Answer clearly and concisely."
-        )
-        system_prompt = (system_prompt + "\n" + extra_instruction).strip()
-        model = getattr(ai_agent, "model", None)
-        temperature = getattr(ai_agent, "temperature", None)
-        max_tokens = getattr(ai_agent, "max_tokens", None)
+        if not flow_agent_name:
+            # Legacy provider bots need the wrapper instruction. A Flow Agent
+            # already owns its instructions; adding more would make the chat
+            # behave differently from the same agent in a Flow conversation.
+            extra_instruction = (
+                "You are a helpful AI assistant. "
+                "Respond directly to the user's message, without repeating "
+                "'user says:' or '[sender] says:'. Answer clearly and concisely."
+            )
+            system_prompt = (system_prompt + "\n" + extra_instruction).strip()
+        model = getattr(ai_agent, "model", None) if ai_agent else None
+        temperature = getattr(ai_agent, "temperature", None) if ai_agent else None
+        max_tokens = getattr(ai_agent, "max_tokens", None) if ai_agent else None
 
-        parent_only = bool(is_contributor and not sub_channel)
-        scope = summarize_channel_if_needed(
-            channel, ai_agent.name, chat_topic=chat_topic,
-            sub_channel=sub_channel if is_contributor else None,
-            parent_only=parent_only,
-        )
+        parent_only = not bool(sub_channel)
+        if is_contributor:
+            # Contributors must never reuse a parent-channel summary: it may
+            # contain messages from before the bot joined. Build their context
+            # only from messages strictly newer than their join timestamp.
+            contributor_joined_at = getattr(member, "flow_joined_at", None)
+            if not contributor_joined_at:
+                log_ai_event(
+                    "ai_skip", chat_message=msg.name, bot_profile=profile.name,
+                    reason="contributor_missing_join_timestamp",
+                )
+                _finish_status("error", "Contributor membership has no join timestamp.")
+                return
+            scope = {
+                "summary_text": "",
+                "messages": list(_scope_messages(
+                    channel, chat_topic, contributor_joined_at,
+                    sub_channel,
+                    parent_only=parent_only,
+                )),
+            }
+        elif ai_agent and not flow_agent_name:
+            scope = summarize_channel_if_needed(
+                channel, ai_agent.name, chat_topic=chat_topic,
+                sub_channel=sub_channel,
+                parent_only=parent_only,
+            )
+        else:
+            # Flow member sessions use the ordinary selected chat scope.
+            scope = {
+                "summary_text": "",
+                "messages": list(_scope_messages(
+                    channel, chat_topic, None,
+                    sub_channel,
+                    parent_only=parent_only,
+                )),
+            }
         messages = []
         summary_text = scope.get("summary_text") or ""
         remaining_msgs = scope.get("messages") or []
@@ -7199,6 +8807,8 @@ def process_ai_reply_job(member, sender, channel, msg, is_contributor=False, rai
             known_bot_profiles = {p.name for p in bot_profiles}
 
         for historical in remaining_msgs:
+            if flow_agent_name and (historical.get("is_deleted") or historical.get("message_type") == "information"):
+                continue
             role = "assistant" if historical.get("sender") in known_bot_profiles else "user"
             clean_text = strip_html(historical.get("content") or "")
             if not clean_text:
@@ -7215,22 +8825,168 @@ def process_ai_reply_job(member, sender, channel, msg, is_contributor=False, rai
             chat_channel=channel, chat_topic=chat_topic,
             sub_channel=sub_channel,
             mode="TOPIC_ONLY" if chat_topic else "WHOLE_SCOPE",
-            bot_profile=profile.name, ai_agent=ai_agent.name,
+            bot_profile=profile.name,
+            ai_agent=ai_agent.name if ai_agent else None,
+            flow_agent=flow_agent_name or None,
+            flow_execution_user=execution_user if flow_agent_name else None,
             selected_message_ids=[m.name for m in remaining_msgs],
-            model=model, system_prompt=system_prompt, messages=messages,
+            model=model,
+            system_prompt=system_prompt,
+            messages=messages,
         )
 
-        reply = _call_ai_with_rate_limit_retry(
-            profile_key=ai_agent.name,
-            profile_doctype="ClefinCode AI Agent Profile",
-            messages=messages,  # Flat list: NOT [messages].
-            system_prompt=system_prompt,
-            model=model,
-            temperature=float(temperature) if temperature is not None else None,
-            max_tokens=int(max_tokens) if max_tokens else None,
-            return_json=False,
-            use_responses_endpoint=False,
-        )
+        if flow_agent_name:
+            from clefincode_chat.api.api_1_4_1.ai_agent import call_flow_agent
+            flow_summary_text = ""
+            # Determine the role from both the queued flag and the actual child
+            # row. This prevents a stale/incorrect boolean from widening history.
+            is_contributor = bool(
+                is_contributor or _is_flow_contributor_membership(member)
+            )
+            flow_history_joined_at = (
+                getattr(member, "flow_joined_at", None) if is_contributor else None
+            )
+            if is_contributor and not flow_history_joined_at:
+                log_ai_event(
+                    "ai_skip", chat_message=msg.name, bot_profile=profile.name,
+                    reason="contributor_missing_join_timestamp",
+                    membership_doctype=getattr(member, "doctype", None),
+                    membership_parentfield=getattr(member, "parentfield", None),
+                )
+                _finish_status("error", "Contributor membership has no join timestamp.")
+                return
+
+            flow_history = list(_scope_messages(
+                channel, chat_topic, flow_history_joined_at,
+                sub_channel, parent_only=parent_only,
+            ))
+            if is_contributor:
+                # Enforce the cutoff again in Python. The SQL scope filter is
+                # retained, but this second check is fail-closed and protects
+                # against DB datetime coercion or an unexpected query path.
+                joined_dt = frappe.utils.get_datetime(flow_history_joined_at)
+                flow_history = [
+                    row for row in flow_history
+                    if row.get("creation")
+                    and frappe.utils.get_datetime(row.get("creation")) > joined_dt
+                ]
+                if not any(row.get("name") == msg.name for row in flow_history):
+                    log_ai_event(
+                        "ai_skip", chat_message=msg.name, bot_profile=profile.name,
+                        reason="trigger_message_not_after_contributor_join_time",
+                        flow_joined_at=str(flow_history_joined_at),
+                        message_creation=str(msg.creation),
+                    )
+                    _finish_status("done")
+                    return
+
+            if chat_topic:
+                flow_history = [row for row in flow_history if row.get("chat_topic") == chat_topic]
+                if not any(row.get("name") == msg.name for row in flow_history):
+                    _finish_status("error", "Message is outside the selected topic history.")
+                    return
+            # Never include messages newer than the requested turn.
+            for index, row in enumerate(flow_history):
+                if row.get("name") == msg.name:
+                    flow_history = flow_history[:index + 1]
+                    break
+            full_flow_history = list(flow_history)
+            visible_history = [row for row in flow_history if not row.get("is_deleted")
+                               and row.get("message_type") != "information"
+                               and strip_html(row.get("content") or "").strip()]
+            # Short chats are verbatim. Long chats may use the existing scoped
+            # summary, but only if it ends before the current turn.
+            if len(visible_history) > 30 and not chat_topic and not is_contributor and profile.ai_agent_profile:
+                try:
+                    summary_purpose = frappe.db.get_value(
+                        "ClefinCode AI Agent Profile", profile.ai_agent_profile, "agent_purpose"
+                    )
+                    if (summary_purpose or "AI Response") == "AI Response":
+                        summary_scope = summarize_channel_if_needed(
+                            channel, profile.ai_agent_profile, chat_topic=chat_topic,
+                            sub_channel=sub_channel, parent_only=parent_only,
+                        )
+                        remaining = list(summary_scope.get("messages") or [])
+                        remaining_ids = {row.get("name") for row in remaining}
+                        if summary_scope.get("summary_text") and msg.name in remaining_ids:
+                            flow_summary_text = summary_scope["summary_text"]
+                            flow_history = [row for row in flow_history if row.get("name") in remaining_ids]
+                except Exception:
+                    frappe.log_error(title="Flow Chat history summary unavailable", message=frappe.get_traceback())
+            # A Flow chat sends the user's words straight to the agent and keeps
+            # history in its Flow Session. Do the same: raw turn(s) only; the
+            # earlier transcript is added just once, when a new session starts.
+            flow_prompt, continuation_prompt = _build_flow_prompts(
+                profile, flow_history, msg, known_bot_profiles,
+                channel_doc=status_ctx["channel_doc"], sub_channel=sub_channel,
+                summary_text=flow_summary_text,
+            )
+            if flow_summary_text:
+                _, continuation_prompt = _build_flow_prompts(
+                    profile, full_flow_history, msg, known_bot_profiles,
+                    channel_doc=status_ctx["channel_doc"], sub_channel=sub_channel,
+                )
+            if not continuation_prompt:
+                log_ai_event("ai_skip", chat_message=msg.name, reason="no_text_for_flow")
+                _finish_status("done")
+                return
+            conversation_scope = _chat_flow_conversation_scope(
+                channel, sub_channel, chat_topic, profile.name, member,
+                is_contributor=is_contributor,
+            )
+            import hashlib
+            import json
+            lock_key = hashlib.sha256(json.dumps(
+                [execution_user, flow_agent_name, conversation_scope]
+            ).encode()).hexdigest()
+
+            def _on_flow_status(flow_status):
+                _set_ai_state(msg.name, profile.name, "running", flow_status=flow_status)
+                _publish_ai_status(status_ctx["channel_doc"], msg, profile.name, "running",
+                                   bot_name=status_ctx["label"], detail=flow_status)
+
+            _on_flow_status("Queued")
+            with _ai_redis_lock(f"cc_flow_session:{frappe.local.site}:{lock_key}", timeout=900, blocking_timeout=120):
+                existing_flow_session, _ = _find_chat_flow_session(
+                    status_ctx["channel_doc"], profile, conversation_scope,
+                    "Contributor" if is_contributor else "Member",
+                )
+                flow_result = call_flow_agent(
+                    flow_agent_name,
+                    flow_prompt,
+                    title=_flow_chat_session_title(
+                        status_ctx["channel_doc"], profile, conversation_scope,
+                        "Contributor" if is_contributor else "Member",
+                    )[0].rsplit(" [", 1)[0],
+                    # Chat-originated turns belong to an interactive Flow chat,
+                    # not a hidden trigger session.
+                    source="Manual",
+                    execution_user=execution_user,
+                    conversation_scope=conversation_scope,
+                    continuation_prompt=continuation_prompt,
+                    existing_session=existing_flow_session,
+                    on_status=_on_flow_status,
+                )
+                if isinstance(flow_result, dict):
+                    reply = flow_result.get("response") or ""
+                    flow_suggestions = flow_result.get("suggestions") or []
+                else:
+                    # Backward compatibility if another implementation returns text.
+                    reply = flow_result or ""
+                    flow_suggestions = []
+        else:
+            reply = _call_ai_with_rate_limit_retry(
+                profile_key=ai_agent.name,
+                profile_doctype="ClefinCode AI Agent Profile",
+                messages=messages,  # Flat list: NOT [messages].
+                system_prompt=system_prompt,
+                model=model,
+                temperature=float(temperature) if temperature is not None else None,
+                max_tokens=int(max_tokens) if max_tokens else None,
+                return_json=False,
+                use_responses_endpoint=False,
+            )
+
         log_ai_event(
             "ai_output", trace_id=trace_id, chat_message=msg.name,
             chat_channel=channel, chat_topic=chat_topic,
@@ -7238,14 +8994,40 @@ def process_ai_reply_job(member, sender, channel, msg, is_contributor=False, rai
             bot_profile=profile.name, response=reply,
         )
         if not reply:
+            _finish_status("done")
             return
 
         reply = str(reply)
-        if "says:" in reply:
+        if "says:" in reply and not flow_agent_name:
             before, after = reply.split("says:", 1)
             if len(before) < 20:
                 reply = after.strip()
-        reply, has_link = linkify_and_detect(reply)
+
+        if flow_agent_name:
+            # Flow returns Markdown (including GFM-style tables). Convert it
+            # into sanitized HTML instead of wrapping Markdown in a <p> tag.
+            has_link = bool(re.search(r"(?:https?://|www\.)", reply, re.IGNORECASE))
+            try:
+                rendered_reply = frappe.utils.markdown(
+                    reply,
+                    sanitize=True,
+                    linkify=True,
+                )
+            except Exception:
+                frappe.log_error(
+                    title="Flow Markdown rendering failed",
+                    message=frappe.get_traceback(),
+                )
+                rendered_reply = frappe.utils.escape_html(reply).replace("\n", "<br>")
+            suggestions_html = _render_flow_suggestions_html(flow_suggestions)
+            reply_content = (
+                f'<div class="cc-flow-markdown">{rendered_reply}</div>'
+                f'{suggestions_html}'
+            )
+        else:
+            # Preserve the existing provider-based AI bot output unchanged.
+            reply, has_link = linkify_and_detect(reply)
+            reply_content = f"<p>{reply}</p>"
 
         # End the context-read transaction before acquiring the channel write
         # lock: concurrent topics must see the latest parent channel version.
@@ -7260,9 +9042,10 @@ def process_ai_reply_job(member, sender, channel, msg, is_contributor=False, rai
                 log_ai_event("ai_skip", chat_message=msg.name,
                              bot_profile=member.profile_id,
                              reason="reply_already_saved_before_send")
+                _finish_status("done")
                 return
             result = send(
-                content=f"<p>{reply}</p>",
+                content=reply_content,
                 user=member.profile_id,
                 room=channel,
                 email=getattr(member, "user", None),
@@ -7270,7 +9053,7 @@ def process_ai_reply_job(member, sender, channel, msg, is_contributor=False, rai
                 is_screenshot=0,
                 is_link=has_link,
                 chat_topic=chat_topic,  # Reply stays in the same topic.
-                sub_channel=sub_channel if is_contributor else None,
+                sub_channel=sub_channel,
                 reply_to_message_name=msg.name,  # Associate AI response with its trigger.
             )
         log_ai_event(
@@ -7283,13 +9066,16 @@ def process_ai_reply_job(member, sender, channel, msg, is_contributor=False, rai
                 message=f"Message {msg.name}: {result}",
             )
             raise RuntimeError(f"Failed to save AI reply to message {msg.name}")
+        _finish_status("done")
 
-        summarize_channel_if_needed(
-            channel, ai_agent.name, chat_topic=chat_topic,
-            sub_channel=sub_channel if is_contributor else None,
-            parent_only=parent_only,
-        )
-    except Exception:
+        if ai_agent:
+            summarize_channel_if_needed(
+                channel, ai_agent.name, chat_topic=chat_topic,
+                sub_channel=sub_channel,
+                parent_only=parent_only,
+            )
+    except Exception as exc:
+        _finish_status("error", _friendly_ai_error(exc))
         log_ai_event(
             "ai_error", trace_id=trace_id,
             chat_message=getattr(msg, "name", None),
@@ -9689,94 +11475,8 @@ def get_reactions_for_message(message_name):
 
 
 def regenerate_ai_replies_after_edit(msg):
-    """Soft-delete bot replies to this message and generate new ones in its scope.
-
-    This is a server-side operation, not a client-side deletion request.
-    Older bot replies without reply_to_message cannot be safely attributed to
-    this message and are deliberately left alone.
-    """
-    from frappe.utils import cint
-
-    channel = frappe.get_doc("ClefinCode Chat Channel", msg.chat_channel)
-    sub_channel = getattr(msg, "sub_channel", None) or None
-    sender_profile = get_profile_id(msg.sender_email)
-    if not sender_profile and channel.type == "Guest" and channel.chat_profile:
-        sender_profile = channel.chat_profile
-    if not sender_profile:
-        log_ai_event("ai_edit_skip", chat_message=msg.name, reason="sender_profile_missing")
-        return
-    if cint(frappe.db.get_value("ClefinCode Chat Profile", sender_profile, "is_ai_bot") or 0):
-        return
-
-    bot_members = []
-    seen = set()
-    if not sub_channel:
-        for member in channel.members or []:
-            if getattr(member, "platform", None) != "Chat" or cint(getattr(member, "is_removed", 0)):
-                continue
-            if getattr(member, "profile_id", None) and member.profile_id not in seen:
-                if cint(frappe.db.get_value("ClefinCode Chat Profile", member.profile_id, "is_ai_bot") or 0):
-                    bot_members.append((member, False))
-                    seen.add(member.profile_id)
-
-    for contributor in channel.contributors or []:
-        if not _contributor_matches_thread(contributor, channel.name, sub_channel):
-            continue
-        if contributor.profile_id and contributor.profile_id not in seen:
-            if cint(frappe.db.get_value("ClefinCode Chat Profile", contributor.profile_id, "is_ai_bot") or 0):
-                bot_members.append((contributor, True))
-                seen.add(contributor.profile_id)
-
-    if not bot_members:
-        return
-
-    bot_ids = [member.profile_id for member, _ in bot_members]
-    prior_replies = frappe.get_all(
-        "ClefinCode Chat Message",
-        filters={
-            "chat_channel": msg.chat_channel,
-            "reply_to_message": msg.name,
-            "sender": ["in", bot_ids],
-            "is_deleted": 0,
-        },
-        fields=["name", "sub_channel", "chat_topic"],
-        limit_page_length=0,
-    )
-    for reply in prior_replies:
-        if (reply.sub_channel or None) != sub_channel or (reply.chat_topic or None) != (msg.chat_topic or None):
-            continue
-        reply_doc = frappe.get_doc("ClefinCode Chat Message", reply.name)
-        frappe.get_doc({
-            "doctype": "CiC Backup Chat Message",
-            "original_content": reply_doc.content,
-            "original_message": reply_doc.name,
-            "change_type": "Delete",
-        }).insert(ignore_permissions=True)
-        reply_doc.is_deleted = 1
-        reply_doc.content = "<p>This message was deleted</p>"
-        reply_doc.save(ignore_permissions=True)
-        event = {
-            "realtime_type": "delete_message",
-            "message_name": reply_doc.name,
-            "channel_name": msg.chat_channel,
-            "room": msg.chat_channel,
-            "sub_channel": sub_channel,
-            "chat_topic": msg.chat_topic,
-        }
-        frappe.publish_realtime(event=msg.chat_channel, message=event, after_commit=True)
-        for member in channel.members or []:
-            if getattr(member, "user", None) and member.platform == "Chat":
-                frappe.publish_realtime(event=msg.chat_channel, message=event,
-                                        user=member.user, after_commit=True)
-
-    # Summaries can contain both old user text and deleted AI responses.
-    # Regenerate from the actual edited/deleted message history.
+    """Invalidate context without automatically generating another reply."""
     frappe.db.delete("ClefinCode Chat Summary", {"chat_channel": msg.chat_channel})
-    frappe.db.commit()
-
-    for member, is_contributor in bot_members:
-        process_ai_reply_job(member, sender_profile, msg.chat_channel, msg,
-                             is_contributor=is_contributor)
 
 @frappe.whitelist()
 def edit_chat_message(message_name, new_content):
@@ -9920,7 +11620,7 @@ def edit_chat_message(message_name, new_content):
         frappe.db.commit()
 
     try:
-        regenerate_ai_replies_after_edit(msg)
+        frappe.db.delete("ClefinCode Chat Summary", {"chat_channel": msg.chat_channel})
     except Exception:
         frappe.log_error(title="AI regeneration after edit failed", message=frappe.get_traceback())
 

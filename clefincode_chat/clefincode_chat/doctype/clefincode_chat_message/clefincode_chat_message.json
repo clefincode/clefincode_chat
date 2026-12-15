@@ -40,6 +40,7 @@
   "column_break_xyikf",
   "send_date",
   "message_type",
+  "ai_reply_deferred",
   "message_template_type",
   "only_receive_by",
   "section_break_jqmrp",
@@ -141,6 +142,16 @@
    "label": "Message Type",
    "in_list_view": 1,
    "options": "\ninformation"
+  },
+  {
+   "fieldname": "ai_reply_deferred",
+   "fieldtype": "Check",
+   "label": "AI Reply Deferred",
+   "default": "0",
+   "hidden": 1,
+   "read_only": 1,
+   "no_copy": 1,
+   "description": "Internal flag: exclude contributor-invitation messages from AI reply triggers."
   },
   {
    "fieldname": "message_template_type",

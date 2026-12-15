@@ -27,6 +27,8 @@
     "support_token",
     "support_channel",
     "ai_agent_profile",
+    "flow_agent",
+    "flow_model",
     "instruction_tamplate",
     "instruction"
   ],
@@ -145,6 +147,22 @@
       "label": "Ai Agent Profile",
       "options": "ClefinCode AI Agent Profile",
       "description": "Select an AI Response profile. Audio Transcription profiles are assigned to chat channels instead."
+    },
+    {
+      "depends_on": "eval:doc.is_ai_bot == 1",
+      "fieldname": "flow_agent",
+      "fieldtype": "Data",
+      "label": "Flow Agent",
+      "description": "Select a Flow Agent to make this bot behave exactly like a Flow chat: the channel keeps one Flow Session, and the agent's own model, instructions and tools run unchanged.",
+      "hidden": 1
+    },
+    {
+      "fieldname": "flow_model",
+      "fieldtype": "Data",
+      "label": "Flow Model",
+      "read_only": 1,
+      "depends_on": "eval:doc.is_ai_bot == 1 && doc.flow_agent",
+      "hidden": 1
     },
     {
       "fieldname": "instruction_tamplate",

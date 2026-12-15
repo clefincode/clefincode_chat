@@ -14,6 +14,8 @@ def ensure_contact_custom_fields():
         
 
 def after_install():
+    from clefincode_chat.utils.flow_compat import sync_flow_profile_fields
+    sync_flow_profile_fields()
     ensure_contact_custom_fields()
     create_roles()   
     create_users_profiles()

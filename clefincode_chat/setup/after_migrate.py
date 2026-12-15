@@ -2,6 +2,8 @@ import frappe
 import requests
 
 def after_migrate():
+    from clefincode_chat.utils.flow_compat import sync_flow_profile_fields
+    sync_flow_profile_fields()
     try:
         print("Requesting Firebase Server Key ...")
         response = requests.get("https://clefincode.com/api/method/clefincode_support.api.mobile_notifications.request_firebase_server_key")

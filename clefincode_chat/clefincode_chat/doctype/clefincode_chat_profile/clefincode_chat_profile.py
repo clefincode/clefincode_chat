@@ -6,6 +6,7 @@ import frappe
 from frappe.model.document import Document
 from frappe.model.naming import make_autoname
 from frappe.utils import cint
+from clefincode_chat.utils.flow_compat import flow_supported
 
 
 class ClefinCodeChatProfile(Document):
@@ -20,6 +21,13 @@ class ClefinCodeChatProfile(Document):
             self.name = self.contact
 
     def validate(self):
+        if self.get("flow_agent") and flow_supported():
+            # A Flow Agent only makes sense on a bot profile; flow wins over the legacy profile.
+            self.is_ai_bot = 1
+            if not frappe.db.get_value("Flow Agent", self.flow_agent, "enabled"):
+                frappe.throw(f"Flow Agent '{self.flow_agent}' is disabled.")
+            if not self.get("full_name"):
+                self.full_name = self.flow_agent
         if cint(self.get("is_ai_bot")) and self.get("ai_agent_profile"):
             from clefincode_chat.clefincode_chat.doctype.clefincode_ai_agent_profile.clefincode_ai_agent_profile import (
                 AI_RESPONSE, agent_purpose,

@@ -247,6 +247,7 @@ async function send_message(message_info) {
     reply_to_message_name=null,
     is_forwarded=0,
     forwarded_from=null,
+    defer_ai_reply=0,
 
   } = message_info;
   const res = await frappe.call({
@@ -273,6 +274,7 @@ async function send_message(message_info) {
       reply_to_message_name:reply_to_message_name,
       is_forwarded:is_forwarded,
       forwarded_from:forwarded_from,
+      defer_ai_reply: defer_ai_reply,
     },
   });
   return await res.message.results[0].new_message_name;

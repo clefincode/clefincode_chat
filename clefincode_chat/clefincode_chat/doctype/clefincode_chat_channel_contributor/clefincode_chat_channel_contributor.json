@@ -13,7 +13,9 @@
     "channel",
     "active_chat_topic",
     "last_message_read",
-    "unread_messages"
+    "unread_messages",
+    "flow_added_by",
+    "flow_joined_at"
   ],
   "fields": [
     {
@@ -37,15 +39,15 @@
     },
     {
       "fieldname": "active_chat_topic",
-       "fieldtype": "Link",
-       "label": "Active Chat Topic",
-       "options": "ClefinCode Chat Topic"
-      },
-      {
-       "fieldname": "last_message_read",
-       "fieldtype": "Icon",
-       "in_list_view": 1,
-       "label": "Last Message Read"
+      "fieldtype": "Link",
+      "label": "Active Chat Topic",
+      "options": "ClefinCode Chat Topic"
+    },
+    {
+      "fieldname": "last_message_read",
+      "fieldtype": "Icon",
+      "in_list_view": 1,
+      "label": "Last Message Read"
     },
     {
       "default": "1",
@@ -66,6 +68,19 @@
       "fieldtype": "Data",
       "in_list_view": 1,
       "label": "Platform"
+    },
+    {
+      "fieldname": "flow_added_by",
+      "fieldtype": "Link",
+      "label": "Flow Bot Added By",
+      "options": "User",
+      "hidden": 1
+    },
+    {
+      "fieldname": "flow_joined_at",
+      "fieldtype": "Datetime",
+      "label": "Flow Bot Joined At",
+      "hidden": 1
     }
   ],
   "index_web_pages_for_search": 1,

@@ -422,7 +422,7 @@ toggle_room_target(roomObj, $row) {
           this.chat_info.chat_space.contributors
         );
   
-         this.setup_contacts(); 
+         this.setup_contacts();
       this.setup_events();
       return;
       } else if(this.new_group == 1){

@@ -325,6 +325,16 @@ save_all_contacts(dialog) {
     this.$chat_info.find(".avatar-frame").css("font-size", "3.5em");
     await this.setup_sections();
     this.setup_events();
+    if (frappe.boot?.clefincode_chat_flow_supported && ["Group", "Contributor", "Topic"].includes(this.roomtype)) {
+      const $flow = $("<div>").addClass("p-4 chat-info-section cc-flow-info-section")
+        .css({ textAlign: "center", display: "none" });
+      const $exit = this.$chat_info.find(".exit-group, .leave-conversation").first();
+      const $topic = this.$chat_info.find(".topic-info-editor-section").first();
+      if (this.roomtype === "Topic" && $topic.length) $flow.insertAfter($topic);
+      else if ($exit.length) $flow.insertBefore($exit);
+      else this.$chat_info.append($flow);
+      await this.chat_space.setupOpenFlowButton();
+    }
   }
 
   async setup_sections() {
@@ -421,23 +431,20 @@ save_all_contacts(dialog) {
 
       group_sections += `<div class="list_present_members">`;
       $.each(room_emails, function () {
-        if (this.is_admin == 1) {
-          group_sections += `
-        <div class="d-flex flex-row justify-content-between align-items-center pb-2 pt-2 delete-member" delete-data="${this.email}">
-        <div >
-          <div >${this.name} (Admin)</div>
-          <div class="small">${this.email}</div>
+        const participantKey = this.email || this.profile_id;
+        const participantLabel = this.is_ai_bot
+          ? `${this.name} (AI Assistant)`
+          : (this.is_admin == 1 ? `${this.name} (Admin)` : this.name);
+        const participantDetail = this.is_ai_bot
+          ? `Flow Assistant${this.role ? ` · ${this.role}` : ""}`
+          : `${this.platform || "Chat"}: ${this.email || this.profile_id || ""}`;
+        group_sections += `
+        <div class="d-flex flex-row justify-content-between align-items-center pb-2 pt-2 delete-member" delete-data="${frappe.utils.escape_html(String(participantKey || ""))}">
+        <div style="min-width:0; overflow-wrap:anywhere;">
+          <div>${frappe.utils.escape_html(String(participantLabel || "Unknown participant"))}</div>
+          <div class="small">${frappe.utils.escape_html(String(participantDetail))}</div>
         </div>
         `;
-        } else {
-          group_sections += `
-        <div class="d-flex flex-row justify-content-between align-items-center pb-2 pt-2 delete-member" delete-data="${this.email}">
-        <div >
-          <div >${this.name}</div>
-          <div class="small">${this.platform}: ${this.email}</div>
-        </div>
-        `;
-        }
 
         if (me.chat_space.profile.is_removed != 1) {
           if (me.is_admin == 1) {
@@ -470,12 +477,12 @@ save_all_contacts(dialog) {
               $.each(con, function () {
                 group_sections += `
               <div class="d-flex flex-row justify-content-between align-items-center pb-2">
-                <div >
-                  <div >${this.name}</div>
-                  <div class="small">${this.email}</div>
+                <div style="min-width:0; overflow-wrap:anywhere;">
+                  <div>${frappe.utils.escape_html(String(this.name || this.profile_id || "Unknown participant"))}${this.is_ai_bot ? " (AI Assistant)" : ""}</div>
+                  <div class="small">${this.is_ai_bot ? "Flow Assistant · Contributor" : frappe.utils.escape_html(String(this.email || ""))}</div>
                 </div>
                 <div class="delete-contributor" c-email="${
-                  this.email
+                  frappe.utils.escape_html(String(this.email || this.profile_id || ""))
                 }" style="cursor: pointer;">${frappe.utils.icon(
                   "close",
                   "md"
@@ -486,9 +493,9 @@ save_all_contacts(dialog) {
               $.each(con, function () {
                 group_sections += `
               <div class="d-flex flex-row justify-content-between">
-              <div >
-                <div >${this.name}</div>
-                <div class="small">${this.email}</div>
+              <div style="min-width:0; overflow-wrap:anywhere;">
+                <div>${frappe.utils.escape_html(String(this.name || this.profile_id || "Unknown participant"))}${this.is_ai_bot ? " (AI Assistant)" : ""}</div>
+                <div class="small">${this.is_ai_bot ? "Flow Assistant · Contributor" : frappe.utils.escape_html(String(this.email || ""))}</div>
               </div>
               </div>`;
               });

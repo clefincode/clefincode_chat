@@ -5,6 +5,7 @@ import html
 import time
 import requests
 import frappe
+from clefincode_chat.utils.flow_compat import flow_supported
 from frappe.utils import cint
 import tiktoken
 from frappe.model.document import Document
@@ -525,7 +526,7 @@ def _scope_filters(channel, chat_topic=None, since_time=None, sub_channel=None, 
     Without a topic, return all messages in the selected thread/channel,
     including messages tagged with topics (existing whole-scope policy).
     """
-    filters = [["chat_channel", "=", channel]]
+    filters = [["chat_channel", "=", channel], ["only_receive_by", "is", "not set"]]
     if sub_channel:
         filters.append(["sub_channel", "=", sub_channel])
     elif parent_only:
@@ -762,3 +763,465 @@ def linkify_and_detect(text: str):
         return f'<a href="{href}" target="_blank" rel="noopener noreferrer">{url}</a>'
     linked = URL_PATTERN.sub(_repl, text)
     return (linked, has_link)
+
+
+# -----------------------------------------------------------------------------
+# Frappe Flow adapter for ClefinCode Chat (opt-in per Chat Profile)
+# -----------------------------------------------------------------------------
+FLOW_SUGGESTIONS_MARKER = "CC_FLOW_SUGGESTIONS"
+
+
+def _extract_flow_suggestions(output):
+    """Extract private follow-up metadata from a Flow response.
+
+    The marker is removed before the response is stored in ClefinCode Chat.
+    Suggestions are plain text only; the frontend renders them as safe links.
+    """
+    output = (output or "").strip()
+    suggestions = []
+    pattern = re.compile(
+        r"<!--\s*CC_FLOW_SUGGESTIONS\s*:\s*(\[.*?\])\s*-->",
+        re.IGNORECASE | re.DOTALL,
+    )
+    match = pattern.search(output)
+    if match:
+        try:
+            raw = json.loads(match.group(1))
+            if isinstance(raw, list):
+                for item in raw:
+                    if not isinstance(item, str):
+                        continue
+                    question = " ".join(item.split()).strip()
+                    if question and question not in suggestions:
+                        suggestions.append(question[:180])
+                    if len(suggestions) == 3:
+                        break
+        except (TypeError, ValueError):
+            suggestions = []
+        output = (output[:match.start()] + output[match.end():]).strip()
+
+    # Also support the explicit block format in case a model escapes HTML comments.
+    block_pattern = re.compile(
+        r"\[\[CC_FLOW_SUGGESTIONS\]\](.*?)\[\[/CC_FLOW_SUGGESTIONS\]\]",
+        re.IGNORECASE | re.DOTALL,
+    )
+    block_match = block_pattern.search(output)
+    if block_match:
+        try:
+            raw = json.loads(block_match.group(1).strip())
+            if isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, str):
+                        question = " ".join(item.split()).strip()
+                        if question and question not in suggestions:
+                            suggestions.append(question[:180])
+                        if len(suggestions) == 3:
+                            break
+        except (TypeError, ValueError):
+            pass
+        output = (output[:block_match.start()] + output[block_match.end():]).strip()
+
+    return output, suggestions[:3]
+
+
+def _add_flow_suggestion_instruction(prompt):
+    """Ask the agent for machine-readable follow-up suggestions for Chat UI."""
+    instruction = (
+        "\n\n[ClefinCode Chat UI metadata requirement]\n"
+        "After your complete user-facing answer, append exactly one HTML comment "
+        "on a separate final line using this format: "
+        '<!--CC_FLOW_SUGGESTIONS:["question 1","question 2","question 3"]-->.'
+        "Provide 2 or 3 short, useful follow-up questions that are specifically "
+        "relevant to the user's request and your answer. Questions must be phrased "
+        "as things the user can ask next. Do not mention this requirement, the "
+        "metadata, or the suggestions inside the user-facing answer. Do not put "
+        "the metadata inside a Markdown code block."
+    )
+    return f"{(prompt or '').rstrip()}{instruction}"
+
+
+def call_flow_agent(
+    agent_name,
+    prompt,
+    title=None,
+    source="Trigger",
+    timeout=600,
+    execution_user=None,
+    conversation_scope=None,
+    existing_session=None,
+    continuation_prompt=None,
+    on_status=None,
+):
+    """Run a Flow Agent as the authenticated Chat user.
+
+    One persistent Flow Session is kept per (user, agent, chat scope, bot), so a
+    chat channel behaves like one continuous Flow conversation: the first turn
+    creates the session, later turns continue it with the Flow Session's own
+    history. `on_status(run_status)` is called whenever the Flow run changes
+    state, so the chat UI can show live progress.
+
+    Frappe Flow stores the creator of a Flow Session as its owner. Flow's
+    authenticated tool callback switches to that session owner before running
+    tools. Therefore, creating the session while the RQ job is running as the
+    original authenticated Chat user makes all Flow tools enforce that user's
+    ERPNext roles and User Permissions.
+
+    No global service account is used and this function never impersonates
+    Administrator or another user.
+    """
+    if not flow_supported():
+        return None
+    import time
+
+    from frappe.flow.lib.session import new_session
+
+    authenticated_user = frappe.session.user
+    execution_user = (execution_user or authenticated_user or "").strip()
+
+    if not authenticated_user or authenticated_user == "Guest":
+        frappe.throw(
+            "Flow-backed Chat bots require an authenticated Frappe user. "
+            "Guest messages cannot execute a private Flow Agent.",
+            exc=frappe.PermissionError,
+        )
+
+    if execution_user != authenticated_user:
+        frappe.throw(
+            "The Flow execution user must match the authenticated Chat user.",
+            exc=frappe.PermissionError,
+        )
+
+    user_info = frappe.db.get_value(
+        "User", authenticated_user, ["enabled", "user_type"], as_dict=True
+    )
+    if not user_info or not int(user_info.enabled or 0):
+        frappe.throw(
+            f"The authenticated Chat user '{authenticated_user}' is missing or disabled.",
+            exc=frappe.PermissionError,
+        )
+
+    if not frappe.db.exists("Flow Agent", agent_name):
+        frappe.throw(f"Flow Agent '{agent_name}' does not exist.")
+
+    if not frappe.db.get_value("Flow Agent", agent_name, "enabled"):
+        frappe.throw(f"Flow Agent '{agent_name}' is disabled.")
+
+    # Do not call frappe.set_user() here. new_session() checks Flow Agent read
+    # permission against the current authenticated user, and Flow Session.owner
+    # is set to that same user. session.chat() also checks Flow Model access.
+    # Keep sessions isolated by authenticated owner, agent, bot and chat scope.
+    import hashlib
+    import json
+    session_name = existing_session
+    session_title = title or f"ClefinCode Chat: {agent_name}"
+    if conversation_scope is not None:
+        scope_key = hashlib.sha256(json.dumps(
+            [authenticated_user, agent_name, conversation_scope],
+            sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+        # The Chat API supplies a descriptive title such as
+        # "Sales - Contributor - Support Bot" or the legacy-compatible
+        # "Chat: Sales" Member title. Keep its lookup suffix identical.
+        readable = " ".join(str(title or agent_name).split())[:120]
+        session_title = f"{readable} [{scope_key[:16]}]"
+        legacy_title = f"ClefinCode Chat: {scope_key}"  # sessions made by older versions
+        # Older contributor sessions may contain the full parent-channel
+        # transcript. Never attach one to the new join-time-limited scope.
+        is_restricted_contributor = (
+            isinstance(conversation_scope, (list, tuple))
+            and any(item in ("contributor-history-v2", "contributor-history-v3")
+                    for item in conversation_scope)
+        )
+        candidates = [session_title] if is_restricted_contributor else [session_title, legacy_title]
+        for candidate in ([] if session_name else candidates):
+            session_name = frappe.db.get_value(
+                "Flow Session", {"owner": authenticated_user, "title": candidate},
+                "name",
+            )
+            if session_name:
+                break
+    frappe.has_permission("Flow Agent", "read", agent_name, throw=True)
+    if session_name:
+        session = frappe.get_doc("Flow Session", session_name)
+        session.check_permission("read")
+    else:
+        session = new_session(
+            agent_name,
+            title=session_title,
+            source=source,
+            approval_mode="Auto-approve",
+        )
+
+    if session.owner != authenticated_user:
+        frappe.throw(
+            "Flow Session owner does not match the authenticated Chat user. "
+            "The AI request was stopped for security.",
+            exc=frappe.PermissionError,
+        )
+
+    # Snapshot the session boundary before adding this turn. Flow emits its
+    # native follow-up chips as a `replies_suggested` entry with a `replies`
+    # array. Keep the list boundary as a fallback for Flow versions without seq.
+    previous_entries = session.entries(path="active").get("entries", [])
+    if session_name and previous_entries:
+        prompt = continuation_prompt or prompt
+    previous_entry_count = len(previous_entries)
+    previous_seq = max(
+        (int(entry.get("seq") or 0) for entry in previous_entries
+         if isinstance(entry, dict)),
+        default=0,
+    )
+    run = session.chat(prompt, source=source)
+    deadline = time.monotonic() + max(10, int(timeout))
+    last_status = None
+
+    def _notify(status):
+        nonlocal last_status
+        if on_status and status != last_status:
+            last_status = status
+            try:
+                on_status(status)
+            except Exception:
+                pass  # progress display must never break the run
+
+    _notify(run.status)
+
+    while time.monotonic() < deadline:
+        session.sync()
+        run.reload()
+        _notify(run.status)
+
+        if run.status in ("Completed", "Failed", "Denied", "Paused"):
+            if run.status != "Completed":
+                frappe.throw(
+                    f"Flow Agent '{agent_name}' ended with status {run.status}: "
+                    f"{run.error or 'No additional error details.'}"
+                )
+
+            output = (run.output or "").strip()
+            if not output:
+                frappe.throw(
+                    f"Flow Agent '{agent_name}' completed without a text response."
+                )
+
+            response, output_suggestions = _extract_flow_suggestions(output)
+            suggestions = []
+            suggestion_source = None
+            entries = []
+            run_payload = {}
+
+            def _plain(value):
+                """Convert Flow/Frappe objects to plain dictionaries safely."""
+                if isinstance(value, dict):
+                    return value
+                if isinstance(value, (list, tuple)):
+                    return [_plain(item) for item in value]
+                for method_name in ("as_dict", "model_dump", "dict"):
+                    method = getattr(value, method_name, None)
+                    if callable(method):
+                        try:
+                            result = method()
+                            if isinstance(result, dict):
+                                return result
+                        except Exception:
+                            pass
+                try:
+                    data = vars(value)
+                    if isinstance(data, dict):
+                        return data
+                except (TypeError, AttributeError):
+                    pass
+                return {}
+
+            def _clean_replies(value):
+                """Normalize Flow reply chips, including object-shaped items."""
+                if isinstance(value, str):
+                    try:
+                        parsed = json.loads(value)
+                        if isinstance(parsed, (list, tuple)):
+                            value = parsed
+                    except (TypeError, ValueError):
+                        return []
+                if not isinstance(value, (list, tuple)):
+                    return []
+
+                cleaned = []
+                seen = set()
+                for item in value:
+                    if isinstance(item, str):
+                        question = item
+                    elif isinstance(item, dict):
+                        question = (
+                            item.get("text") or item.get("label") or item.get("reply")
+                            or item.get("message") or item.get("value") or item.get("title")
+                        )
+                    else:
+                        item_data = _plain(item)
+                        question = (
+                            item_data.get("text") or item_data.get("label")
+                            or item_data.get("reply") or item_data.get("message")
+                            or item_data.get("value") or item_data.get("title")
+                        )
+                    if not isinstance(question, str):
+                        continue
+                    question = " ".join(question.split()).strip()
+                    if question and question not in seen:
+                        seen.add(question)
+                        cleaned.append(question[:180])
+                    if len(cleaned) >= 4:
+                        break
+                return cleaned
+
+            def _find_suggested_replies(value, depth=0):
+                """Find Flow's native suggested-replies payload in run/entry data."""
+                if depth > 12:
+                    return []
+                value = _plain(value)
+                if isinstance(value, list):
+                    for child in reversed(value):
+                        found = _find_suggested_replies(child, depth + 1)
+                        if found:
+                            return found
+                    return []
+                if not isinstance(value, dict):
+                    return []
+
+                entry_type = str(
+                    value.get("type") or value.get("event") or value.get("kind") or ""
+                ).strip().lower().replace("-", "_")
+                suggestion_event = entry_type in {
+                    "replies_suggested", "suggested_replies", "suggestions_suggested",
+                    "flow_replies_suggested", "suggested_reply",
+                }
+                if suggestion_event:
+                    for key in ("replies", "suggestions", "suggested_replies", "items", "data"):
+                        found = _clean_replies(value.get(key))
+                        if found:
+                            return found
+
+                # Flow releases may attach the same data to a run, assistant
+                # entry, metadata object, or a camelCase/snake_case property.
+                explicit_keys = (
+                    "suggested_replies", "suggestedReplies", "suggested_replies_json",
+                    "suggestions", "suggested_questions", "suggestedQuestions",
+                    "follow_up_suggestions", "followUpSuggestions", "quick_replies",
+                    "quickReplies",
+                )
+                for key in explicit_keys:
+                    found = _clean_replies(value.get(key))
+                    if found:
+                        return found
+
+                # Only treat a generic `replies` array as suggestions when its
+                # containing event identifies it as a suggestion event.
+                for key in ("data", "payload", "metadata", "result", "response", "content", "output", "entries", "log", "events"):
+                    child = value.get(key)
+                    if isinstance(child, (dict, list, tuple)):
+                        found = _find_suggested_replies(child, depth + 1)
+                        if found:
+                            return found
+                return []
+
+            try:
+                # Some Flow versions expose suggestions directly on Flow Run,
+                # while others append a replies_suggested entry to the session.
+                run_payload = _plain(run)
+                run_name = getattr(run, "name", None) or run_payload.get("name")
+                if run_name and frappe.db.exists("Flow Run", run_name):
+                    run_doc_payload = frappe.get_doc("Flow Run", run_name).as_dict()
+                    if isinstance(run_doc_payload, dict):
+                        run_payload.update(run_doc_payload)
+
+                suggestion_sources = [("flow_run", run_payload)]
+
+                entry_result = session.entries(path="active") or {}
+                if isinstance(entry_result, dict):
+                    raw_entries = entry_result.get("entries", []) or []
+                    # Some versions return suggestion metadata alongside entries.
+                    suggestion_sources.insert(0, ("session_entries_result", entry_result))
+                elif isinstance(entry_result, (list, tuple)):
+                    raw_entries = list(entry_result)
+                    suggestion_sources.insert(0, ("session_entries_result", entry_result))
+                else:
+                    raw_entries = []
+
+                entries = [_plain(entry) for entry in raw_entries]
+                # Prefer Flow's sequence number when present. Otherwise use
+                # the append-only boundary captured before this chat turn.
+                current_sequences = [
+                    int(entry.get("seq") or 0)
+                    for entry in entries
+                    if isinstance(entry, dict) and entry.get("seq") is not None
+                ]
+                if previous_seq and current_sequences:
+                    new_entries = [
+                        entry for entry in entries
+                        if isinstance(entry, dict)
+                        and entry.get("seq") is not None
+                        and int(entry.get("seq") or 0) > previous_seq
+                    ]
+                else:
+                    new_entries = entries[previous_entry_count:]
+
+                # First inspect only entries created by this run, newest first.
+                for entry in reversed(new_entries):
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_type = str(entry.get("type") or entry.get("event") or "").lower()
+                    if entry_type in ("user_message", "user-message"):
+                        break
+                    found = _find_suggested_replies(entry)
+                    if found:
+                        suggestions = found
+                        suggestion_source = "new_flow_session_entry"
+                        break
+
+                # Fall back to the complete run/session payloads. The extractor
+                # searches only explicit suggestion fields/event types, so it
+                # won't mistake ordinary tool replies for suggestion chips.
+                if not suggestions:
+                    for source_name, source_value in suggestion_sources:
+                        suggestions = _find_suggested_replies(source_value)
+                        if suggestions:
+                            suggestion_source = source_name
+                            break
+
+                if not suggestions:
+                    suggestions = _find_suggested_replies(new_entries)
+                    if suggestions:
+                        suggestion_source = "new_flow_entries_nested"
+
+            except Exception:
+                frappe.log_error(
+                    title="Flow suggested replies unavailable",
+                    message=frappe.get_traceback(),
+                )
+
+            # Supports agents that emit the optional Chat metadata marker.
+            if not suggestions:
+                suggestions = _clean_replies(output_suggestions)
+                if suggestions:
+                    suggestion_source = "assistant_output_metadata"
+
+            log_ai_event(
+                "flow_suggestions_extracted",
+                agent=agent_name,
+                suggestion_count=len(suggestions),
+                suggestion_source=suggestion_source,
+                entry_count=len(entries),
+                run_keys=sorted(run_payload.keys()) if isinstance(run_payload, dict) else [],
+                entry_types=[
+                    str(entry.get("type") or entry.get("event") or "")
+                    for entry in entries[-12:] if isinstance(entry, dict)
+                ],
+            )
+            return {
+                "response": response or output,
+                "suggestions": suggestions,
+            }
+
+        time.sleep(0.5)
+
+    frappe.throw(
+        f"Flow Agent '{agent_name}' did not finish within {timeout} seconds."
+    )

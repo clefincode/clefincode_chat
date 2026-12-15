@@ -212,6 +212,10 @@ export default class ChatSpace {
     this.searchActive = false;
 
     this.realtimeHandlers = new Map();
+    if (frappe.boot?.clefincode_chat_flow_supported) {
+      this.flowBotMessageCache = new Map();
+      this.ensureFlowChatStyles();
+    }
     this.$emojiMenu = null;
     this.selectionMode = false;
     this.selectedMessages = new Set();
@@ -297,6 +301,9 @@ export default class ChatSpace {
     this.timeline_filter_context = opts.timeline_filter_context || null;
 
     this.messageCache = new Map();
+    // Realtime subscriptions can be replayed during reconnect/setup. Keep a
+    // bounded set of message IDs so one stored message is rendered only once.
+    this.receivedRealtimeMessageIds = new Set();
     this.ready = this.setup();
   }
   async fetchTopicColorFromDB(topicName) {
@@ -617,6 +624,393 @@ shouldHideTopicSeparators() {
   return this.profile.room_type === "Contributor"
     ? this.profile.parent_channel
     : this.profile.room;
+}
+
+getEffectiveSubChannel(chatRoom = null) {
+  if (this.profile?.room_type !== "Contributor") return null;
+  const subChannel = this.last_active_sub_channel || this.profile.room || null;
+  return subChannel && subChannel !== chatRoom ? subChannel : null;
+}
+
+async setupOpenFlowButton() {
+  if (!frappe.boot?.clefincode_chat_flow_supported) return;
+  if (this.profile?.user === "Guest") return;
+  this.$chat_space.find(".chat-header .cc-open-flow-btn").remove();
+  const $section = this.chat_info?.$chat_info?.find(".cc-flow-info-section");
+  if (!$section?.length) return;
+  const requestId = (this._flowInfoRequestId || 0) + 1;
+  this._flowInfoRequestId = requestId;
+  $section.empty().hide();
+  const channel = this.chat_topic_channel || this.getCurrentChatChannel();
+  if (!channel) return;
+
+  const subChannel = this.profile.room_type === "Contributor"
+    ? (this.profile.room || this.last_active_sub_channel || null)
+    : null;
+  const chatTopic = this.getOutgoingTopicInfo()?.chat_topic || null;
+
+  try {
+    const response = await frappe.call({
+      method: "clefincode_chat.api.api_1_4_1.api.get_chat_flow_sessions",
+      args: { channel, sub_channel: subChannel, chat_topic: chatTopic },
+      quiet: true
+    });
+    const bots = response.message?.bots || [];
+    if (!bots.length) return;
+
+    if (this._flowInfoRequestId !== requestId || !$section.closest(".chat-info").length) return;
+
+    if (chatTopic) {
+      $("<div>").css({fontWeight: 600, textAlign: "start", marginBottom: "8px"})
+        .text(`${__("Topic Flow Sessions")} · ${bots[0].topic_subject || chatTopic}`).appendTo($section);
+    }
+    bots.forEach((bot) => {
+      const title = bot.session_title || bot.label || bot.flow_agent;
+      const $row = $("<div>").css({
+        display: "flex", alignItems: "center", justifyContent: "space-between",
+        gap: "8px", padding: "6px 0", textAlign: "start"
+      });
+      const $info = $("<div>").css({ flex: "1 1 0", minWidth: 0, overflowWrap: "anywhere" });
+      $("<div>").css({ fontWeight: 600, fontSize: "12px" })
+        .text(title).appendTo($info);
+      $("<div>").css({ fontSize: "11px", color: "var(--text-muted)" })
+        .text(bot.session_name ? __("Flow Session") : __("Not yet created"))
+        .appendTo($info);
+      const $button = $("<button>", { type: "button" })
+        .addClass("cc-open-flow-btn")
+        .css({ margin: 0 })
+        .attr("title", __("Open this chat's Flow Session"))
+        .text(__("Open in Flow"));
+      $button.on("click", () => this.openChatFlowSessions([bot], { channel, subChannel, chatTopic }));
+      $row.append($info, $button).appendTo($section);
+    });
+    $section.show();
+  } catch (error) {
+    // The chat must remain usable if Flow is unavailable or not permitted.
+    console.warn("Unable to load chat Flow sessions", error);
+  }
+}
+
+async openChatFlowSessions(bots, scope) {
+  if (!frappe.boot?.clefincode_chat_flow_supported) return;
+  const openSession = async (bot, dialog = null) => {
+    try {
+      if (dialog) dialog.hide();
+      const response = await frappe.call({
+        method: "clefincode_chat.api.api_1_4_1.api.get_or_create_chat_flow_session",
+        args: {
+          channel: scope.channel,
+          profile_id: bot.profile_id,
+          sub_channel: scope.subChannel,
+          chat_topic: scope.chatTopic,
+          existing_session: bot.session_name || null
+        },
+        freeze: true,
+        freeze_message: __("Opening Flow chat...")
+      });
+      const sessionName = response.message?.session_name;
+      if (!sessionName) throw new Error(__("The Flow conversation could not be opened."));
+
+      // Frappe v16.60+ exposes this API to open the native conversational
+      // Flow panel on a specific persisted chat. Do not navigate to the
+      // Flow Session DocType form: that is only the record editor.
+      if (window.flow && typeof window.flow.open === "function") {
+        try {
+          await window.flow.open({ session: sessionName });
+          return;
+        } catch (panelError) {
+          console.warn("Flow panel could not open the requested chat; using the full-page chat.", panelError);
+        }
+      }
+
+      // Full-page conversational Flow route fallback (not the DocType form).
+      window.location.href = `/flow/s/${encodeURIComponent(sessionName)}`;
+    } catch (error) {
+      console.error("Unable to open chat in Flow", error);
+      frappe.msgprint({
+        title: __("Unable to open Flow chat"),
+        message: error.message || __("Could not open the Flow conversation. Check Flow availability and permissions."),
+        indicator: "red"
+      });
+    }
+  };
+
+  if (!bots || !bots.length) return;
+  if (bots.length === 1) {
+    await openSession(bots[0]);
+    return;
+  }
+
+  const dialog = new frappe.ui.Dialog({
+    title: __("Open in Flow"),
+    fields: [{ fieldtype: "HTML", fieldname: "flow_sessions" }]
+  });
+  const $list = $(dialog.fields_dict.flow_sessions.wrapper).empty();
+  bots.forEach((bot) => {
+    const $row = $("<div>").css({
+      display: "flex", alignItems: "center", justifyContent: "space-between",
+      gap: "12px", padding: "12px 0", borderBottom: "1px solid var(--border-color)"
+    });
+    const $info = $("<div>").css({ minWidth: 0 });
+    $("<div>").css({ fontWeight: 600 }).text(bot.session_title || bot.label || bot.flow_agent).appendTo($info);
+    $("<div>").css({ fontSize: "11px", color: "var(--text-muted)" })
+      .text(bot.session_name ? (bot.active === false ? `${bot.flow_agent} · ${__("Removed")}` : bot.flow_agent) : __("A new Flow Session will be created when opened"))
+      .appendTo($info);
+    const $open = $("<button>", { type: "button" })
+      .addClass("btn btn-sm btn-primary")
+      .text(__("Open in Flow"))
+      .on("click", () => openSession(bot, dialog));
+    $row.append($info, $open).appendTo($list);
+  });
+  dialog.show();
+}
+
+ensureFlowChatStyles() {
+  if (!frappe.boot?.clefincode_chat_flow_supported) return;
+  if (document.getElementById("cc-flow-chat-enhancements")) return;
+
+  const style = document.createElement("style");
+  style.id = "cc-flow-chat-enhancements";
+  style.textContent = `
+    .cc-open-flow-btn { flex: 0 0 auto; margin: 0 8px; padding: 6px 11px; border: 1px solid var(--border-color, #d9dee5); border-radius: 8px; background: var(--control-bg, transparent); color: var(--text-color, inherit); font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .cc-open-flow-btn:hover { border-color: var(--primary, #2490ef); color: var(--primary, #2490ef); }
+    .cc-flow-markdown { max-width: 100%; overflow-wrap: anywhere; line-height: 1.55; }
+    .cc-flow-markdown p { margin: 0 0 8px; }
+    .cc-flow-markdown p:last-child { margin-bottom: 0; }
+    .cc-flow-markdown table { width: 100%; max-width: 100%; border-collapse: collapse; margin: 12px 0; display: block; overflow-x: auto; font-size: 12px; }
+    .cc-flow-markdown table th, .cc-flow-markdown table td { border: 1px solid var(--border-color, #d9dee5); padding: 7px 10px; text-align: left; vertical-align: top; min-width: 90px; }
+    .cc-flow-markdown table th { background: var(--subtle-fg, rgba(127,127,127,.10)); font-weight: 700; }
+    .cc-flow-markdown table tr:nth-child(even) td { background: var(--subtle-fg, rgba(127,127,127,.045)); }
+    .cc-flow-markdown ul, .cc-flow-markdown ol { padding-left: 22px; margin: 7px 0; }
+    .cc-flow-markdown pre { max-width: 100%; overflow-x: auto; padding: 10px 12px; border-radius: 8px; background: var(--code-bg, rgba(127,127,127,.10)); }
+    .cc-flow-markdown code { overflow-wrap: anywhere; }
+    .cc-flow-markdown blockquote { border-left: 3px solid var(--primary, #2490ef); margin: 10px 0; padding: 4px 12px; color: var(--text-muted, #6b7280); }
+    .cc-flow-generate-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; padding-top: 9px; border-top: 1px solid var(--border-color, rgba(127,127,127,.22)); }
+    .cc-flow-generate-btn { display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--primary, #2490ef); border-radius: 18px; padding: 6px 11px; background: var(--control-bg, transparent); color: var(--primary, #2490ef); font-size: 12px; font-weight: 600; line-height: 1.35; cursor: pointer; transition: background .15s ease, opacity .15s ease; }
+    .cc-flow-generate-btn:hover:not(:disabled) { background: var(--bg-light-gray, rgba(36,144,239,.09)); }
+    .cc-flow-generate-btn:disabled { opacity: .72; cursor: wait; }
+    .cc-flow-generate-btn .cc-flow-sparkle { font-size: 15px; line-height: 1; }
+    .cc-flow-generate-btn.is-queued .cc-flow-sparkle { animation: cc-flow-pulse 1.2s ease-in-out infinite; }
+    @keyframes cc-flow-pulse { 0%,100% { opacity: .45; transform: scale(.9); } 50% { opacity: 1; transform: scale(1.08); } }
+    .cc-flow-markdown h1, .cc-flow-markdown h2, .cc-flow-markdown h3, .cc-flow-markdown h4 { margin: 14px 0 6px; line-height: 1.3; font-weight: 700; }
+    .cc-flow-markdown h1 { font-size: 1.25em; } .cc-flow-markdown h2 { font-size: 1.15em; } .cc-flow-markdown h3, .cc-flow-markdown h4 { font-size: 1.05em; }
+    .cc-flow-markdown h1:first-child, .cc-flow-markdown h2:first-child, .cc-flow-markdown h3:first-child { margin-top: 0; }
+    .cc-flow-markdown :not(pre) > code { padding: 1px 5px; border-radius: 4px; background: var(--code-bg, rgba(127,127,127,.14)); font-size: .92em; }
+    .cc-flow-markdown pre { position: relative; padding-top: 30px; font-size: 12px; line-height: 1.5; }
+    .cc-flow-markdown pre::after { content: "Copy"; position: absolute; top: 6px; right: 8px; font: 600 11px/1 var(--font-stack, sans-serif); padding: 4px 8px; border-radius: 6px; background: var(--control-bg, rgba(127,127,127,.18)); color: var(--text-muted, #6b7280); opacity: .8; cursor: pointer; user-select: none; }
+    .cc-flow-markdown pre:hover::after { opacity: 1; color: var(--text-color, inherit); }
+    .cc-flow-markdown pre.is-copied::after { content: "Copied ✓"; color: var(--green-600, #16a34a); opacity: 1; }
+    .cc-flow-markdown hr { border: 0; border-top: 1px solid var(--border-color, rgba(127,127,127,.25)); margin: 12px 0; }
+    .cc-flow-markdown a { text-decoration: underline; text-underline-offset: 2px; }
+    .cc-ai-status { display: flex; align-items: flex-start; gap: 10px; margin: 8px 12px 12px; padding: 10px 12px; max-width: 78%; border: 1px solid var(--border-color, rgba(127,127,127,.25)); border-radius: 14px; border-top-left-radius: 4px; background: var(--subtle-fg, rgba(127,127,127,.07)); animation: cc-ai-in .18s ease-out; }
+    .cc-ai-status .cc-ai-avatar { flex: 0 0 auto; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-size: 14px; color: #fff; background: linear-gradient(135deg, var(--primary, #2490ef), #7c5cff); }
+    .cc-ai-status .cc-ai-title { font-size: 12px; font-weight: 600; color: var(--text-color, inherit); display: flex; align-items: center; gap: 8px; }
+    .cc-ai-status .cc-ai-sub { font-size: 11.5px; color: var(--text-muted, #6b7280); margin-top: 2px; }
+    .cc-ai-dots { display: inline-flex; gap: 3px; }
+    .cc-ai-dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--primary, #2490ef); animation: cc-ai-bounce 1.2s infinite ease-in-out both; }
+    .cc-ai-dots i:nth-child(2) { animation-delay: .15s; } .cc-ai-dots i:nth-child(3) { animation-delay: .3s; }
+    @keyframes cc-ai-bounce { 0%,80%,100% { transform: translateY(0); opacity: .4; } 40% { transform: translateY(-4px); opacity: 1; } }
+    @keyframes cc-ai-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+    .cc-ai-status.is-error { border-color: var(--red-300, #fca5a5); background: var(--red-50, rgba(239,68,68,.07)); }
+    .cc-ai-status.is-error .cc-ai-avatar { background: var(--red-500, #ef4444); }
+    .cc-ai-retry { margin-top: 6px; border: 1px solid var(--primary, #2490ef); background: transparent; color: var(--primary, #2490ef); border-radius: 14px; padding: 3px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .cc-ai-retry:hover { background: var(--bg-light-gray, rgba(36,144,239,.09)); }
+    .cc-ai-retry:disabled { opacity: .6; cursor: wait; }
+    @media (prefers-reduced-motion: reduce) { .cc-ai-dots i, .cc-flow-generate-btn.is-queued .cc-flow-sparkle, .cc-ai-status { animation: none; } }
+  `;
+  document.head.appendChild(style);
+
+  // One delegated handler: the "Copy" chip drawn on code blocks of AI replies.
+  if (!window.__ccCodeCopyBound) {
+    window.__ccCodeCopyBound = true;
+    document.addEventListener("click", (event) => {
+      const pre = event.target.closest && event.target.closest(".cc-flow-markdown pre");
+      if (!pre) return;
+      const box = pre.getBoundingClientRect();
+      if (event.clientX < box.right - 84 || event.clientY > box.top + 36) return;
+      const text = pre.innerText.replace(/\s*Copy\s*$/, "");
+      const done = () => {
+        pre.classList.add("is-copied");
+        setTimeout(() => pre.classList.remove("is-copied"), 1600);
+      };
+      if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(done, () => { frappe.utils.copy_to_clipboard(text); done(); });
+      else { frappe.utils.copy_to_clipboard(text); done(); }
+    });
+  }
+}
+
+/* ---------- Live AI status (queued / working / error + retry) ---------- */
+handleAIStatus(res) {
+  if (!frappe.boot?.clefincode_chat_flow_supported) return;
+  if (!res || res.channel !== this.getCurrentChatChannel()) return;
+  if (res.chat_topic && this.chat_topic_space && res.chat_topic !== this.chat_topic_space) return;
+  if (res.state === "done") { this.clearAIStatus(res.bot_profile); return; }
+  this.showAIStatus(res);
+  if (res.state === "error") this.refreshManualAIAction?.();
+}
+
+showAIStatus(res) {
+  if (!frappe.boot?.clefincode_chat_flow_supported) return;
+  if (!this.$chat_space_container?.length) return;
+  const isError = res.state === "error";
+  const prev = this._aiStatus;
+  const sameRun = prev && prev.bot === res.bot_profile && prev.message === res.message_name && prev.state !== "error";
+  const since = sameRun ? prev.since
+    : (res.started && Math.abs(Date.now() / 1000 - res.started) < 900 ? res.started * 1000 : Date.now());
+  this._aiStatus = {bot: res.bot_profile, message: res.message_name, state: res.state, since,
+                    shownAt: sameRun ? prev.shownAt : Date.now()};
+
+  if (!this.$aiStatus?.length) this.$aiStatus = $('<div class="cc-ai-status" role="status" aria-live="polite">');
+  const name = frappe.utils.escape_html(res.bot_name || __("AI Assistant"));
+  const subFor = (secs) => {
+    if (res.detail === "Queued" || res.state === "queued") return __("Waiting to start…");
+    if (secs >= 25) return __("Still working — complex requests can take a minute…") + ` ${secs}s`;
+    return secs >= 3 ? `${__("Working on it…")} ${secs}s` : __("Thinking…");
+  };
+
+  this.$aiStatus.toggleClass("is-error", isError);
+  if (isError) {
+    this._stopAIStatusTimer();
+    const reason = frappe.utils.escape_html(res.detail || res.error || __("The assistant couldn't complete this request."));
+    this.$aiStatus.html(`<div class="cc-ai-avatar">!</div><div><div class="cc-ai-title">${name}</div>
+      <div class="cc-ai-sub">${reason}</div><button type="button" class="cc-ai-retry">${__("Retry")}</button></div>`);
+    this.$aiStatus.find(".cc-ai-retry").on("click", async (e) => {
+      const btn = $(e.currentTarget).prop("disabled", true).text(__("Retrying…"));
+      try {
+        await frappe.call({method: "clefincode_chat.api.api_1_4_1.api.trigger_flow_ai_reply",
+          args: {chat_message_name: res.message_name, bot_profile_id: res.bot_profile}});
+      } catch (err) { btn.prop("disabled", false).text(__("Retry")); }
+    });
+  } else {
+    this.$aiStatus.html(`<div class="cc-ai-avatar">✦</div><div><div class="cc-ai-title">${name}
+      <span class="cc-ai-dots"><i></i><i></i><i></i></span></div><div class="cc-ai-sub"></div></div>`);
+    const tick = () => {
+      const secs = Math.max(0, Math.floor((Date.now() - this._aiStatus.since) / 1000));
+      this.$aiStatus.find(".cc-ai-sub").text(subFor(secs));
+      if (Date.now() - this._aiStatus.since > 16 * 60 * 1000) this.clearAIStatus();  // safety net
+    };
+    tick();
+    this._stopAIStatusTimer();
+    this._aiStatusTimer = setInterval(tick, 1000);
+  }
+  // Always the last row of the conversation.
+  this.$chat_space_container.append(this.$aiStatus);
+  scroll_to_bottom(this.$chat_space_container);
+}
+
+_stopAIStatusTimer() {
+  if (this._aiStatusTimer) { clearInterval(this._aiStatusTimer); this._aiStatusTimer = null; }
+}
+
+clearAIStatus(botProfile) {
+  if (botProfile && this._aiStatus && this._aiStatus.bot !== botProfile) return;
+  this._stopAIStatusTimer();
+  this._aiStatus = null;
+  this.$aiStatus?.remove();
+  this.$aiStatus = null;
+}
+
+refreshManualAIAction() {
+  if (!frappe.boot?.clefincode_chat_flow_supported) return;
+  if (!this.$chat_space_container?.length || !this.$chat_space?.length) return;
+  if (this._manualAITimer) { this._manualAIRefresh?.(); return; }
+  const refresh = async () => {
+    if (!this.$wrapper?.closest("body").length) {
+      clearInterval(this._manualAITimer);
+      this._manualAITimer = null;
+      return;
+    }
+    if (this._manualAIRefreshing) return;
+    this._manualAIRefreshing = true;
+    try {
+      const channel = this.getCurrentChatChannel();
+      const sub = this.getEffectiveSubChannel(channel);
+      const topic = this.chat_topic_space || null;
+      const blocked = !channel || this.profile.user === "Guest" ||
+        this.not_authorized_user || this.topic_read_only || this.isTimelineTopicWindow() ||
+        Number(this.profile.is_removed || 0) ||
+        String(this.chat_status || "").toLowerCase() === "closed";
+      if (blocked) {
+        this._manualAIKey = null;
+        this.$manualAIAction?.empty().hide();
+        return;
+      }
+      const r = await frappe.call({
+        method: "clefincode_chat.api.api_1_4_1.api.get_manual_ai_state",
+        args: { channel, sub_channel: sub && sub !== channel ? sub : null, chat_topic: topic },
+        quiet: true
+      });
+      const state = r.message || {};
+      const bots = state.bots || [];
+      // Restore / reconcile the live status from the server (page reloads, missed events).
+      const working = bots.filter(b => b.state === "queued" || b.state === "running");
+      const failed = bots.filter(b => b.state === "failed");
+      if (working.length) {
+        const b = working[0];
+        if (!this._aiStatus || this._aiStatus.state === "error" || this._aiStatus.message !== state.message_name) {
+          this.showAIStatus({channel, bot_profile: b.profile_id, bot_name: b.label, state: b.state,
+                             started: b.started, message_name: state.message_name});
+        }
+      } else if (failed.length) {
+        const b = failed[0];
+        if (!this._aiStatus || this._aiStatus.state !== "error") {
+          this.showAIStatus({channel, bot_profile: b.profile_id, bot_name: b.label, state: "error",
+                             detail: b.error, message_name: state.message_name});
+        }
+      } else if (this._aiStatus && Date.now() - this._aiStatus.shownAt > 8000) {
+        this.clearAIStatus();  // nothing running on the server any more
+      }
+      // Failed bots get their Retry inside the status row; working bots need no button.
+      // Auto-reply bots need the manual button only as a fallback when nothing is running.
+      const buttonBots = bots.filter(b => !b.auto && b.state !== "queued" && b.state !== "running" && b.state !== "failed");
+      if (!buttonBots.length) {
+        // Clear the old button identity as well as hiding it. Otherwise a
+        // stale action can be reused if the next server response has the same
+        // message/bot key after membership changes.
+        this._manualAIKey = null;
+        this.$manualAIAction?.empty().hide();
+        return;
+      }
+      if (!this.$manualAIAction?.length) {
+        this.$manualAIAction = $("<div>").addClass("cc-flow-generate-actions")
+          .css({justifyContent: "center", padding: "8px", margin: 0, flexShrink: 0});
+      }
+      if (this.$chat_actions?.length && this.$chat_actions.parent().length) {
+        this.$chat_actions.before(this.$manualAIAction);
+      } else if (!this.$manualAIAction.parent().length) {
+        this.$chat_space_container.after(this.$manualAIAction);
+      }
+      const key = JSON.stringify([state.message_name, buttonBots.map(b => b.profile_id)]);
+      if (this._manualAIKey !== key) {
+        this._manualAIKey = key;
+        this.$manualAIAction.empty();
+        buttonBots.forEach(bot => {
+          const label = buttonBots.length === 1 ? __("Generate AI Response") : `${__("Generate with")} ${bot.label}`;
+          const button = $("<button>", {type: "button"}).addClass("cc-flow-generate-btn").text(label);
+          button.on("click", async () => {
+            const buttons = this.$manualAIAction.find("button");
+            buttons.prop("disabled", true);
+            button.text(__("Generating response..."));
+            try {
+              const result = await frappe.call({method: "clefincode_chat.api.api_1_4_1.api.trigger_flow_ai_reply",
+                args: {chat_message_name: state.message_name, bot_profile_id: bot.profile_id}});
+              if (result.message?.already_replied) { this.$manualAIAction.hide(); return; }
+              if (!result.message?.queued) throw new Error("AI request not queued");
+              this._manualAIKey = null;       // rebuilt if the run ends without a reply
+              this.$manualAIAction.hide();    // the live status row takes over
+              setTimeout(() => { buttons.prop("disabled", false); button.text(label); }, 195000);
+            } catch (e) { buttons.prop("disabled", false); button.text(label); }
+          });
+          this.$manualAIAction.append(button);
+        });
+      }
+      this.$manualAIAction.show();
+    } catch (e) { console.error("[Manual AI Response] Error:", e); this.$manualAIAction?.hide(); }
+    finally { this._manualAIRefreshing = false; }
+  };
+  this._manualAIRefresh = refresh;
+  this._manualAITimer = setInterval(refresh, 5000);
+  refresh();
 }
 
 async fetchMessagesForCurrentContext(offset = this.messages_offset, limit = this.messages_limit) {
@@ -2711,6 +3105,7 @@ async fetch_single_message(messageName) {
 
 
     this.$chat_space.append(header_html);
+    await this.setupOpenFlowButton();
 
     this.applyTopicHeaderBorderColor?.();
   
@@ -5281,7 +5676,7 @@ async setup_messages(messages_list) {
     }
 
 getOutgoingTopicInfo() {
-  const isTopicWindow = this.is_topic_window ;
+  const isTopicWindow = this.is_topic_window || this.profile.room_type === "Topic";
 
   const topicName = isTopicWindow
     ? this.chat_topic_space || this.profile.chat_topic || this.chat_topic
@@ -7000,7 +7395,7 @@ async closeTopicForConversation(chatTopic = null) {
     const results = await close_chat_topic(
       chatChannel,
       chatTopic,
-      this.last_active_sub_channel,
+      this.getEffectiveSubChannel(chatChannel),
       this.profile?.user_email,
       this.profile?.user
     );
@@ -7520,6 +7915,46 @@ async getFirstRealTopicMessageName(topicName) {
 
         $message_element.append($contentToAppend);
 
+        // Flow follow-up suggestions: clicking a suggestion sends it as the
+        // next user turn through the existing chat composer and API. Because
+        // the backend stores the Flow Session per chat scope, this continues
+        // the same Flow conversation.
+        if (frappe.boot?.clefincode_chat_flow_supported) $message_element.on(
+          "click.ccFlowSuggestion",
+          'a.cc-flow-suggestion[href^="#cc-flow-suggestion:"]',
+          async (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+
+            const href = event.currentTarget.getAttribute("href") || "";
+            const prefix = "#cc-flow-suggestion:";
+            if (!href.startsWith(prefix)) return;
+
+            let question = "";
+            try {
+              question = decodeURIComponent(href.slice(prefix.length)).trim();
+            } catch (error) {
+              console.warn("Invalid Flow suggestion link", error);
+              return;
+            }
+            if (!question) return;
+
+            const $editor = this.$chat_space.find(".type-message .ql-editor");
+            if (!$editor.length) return;
+
+            // Prevent double submissions while the async send is in progress.
+            const $suggestion = $(event.currentTarget);
+            if ($suggestion.attr("aria-disabled") === "true") return;
+            $suggestion.attr("aria-disabled", "true");
+            $editor.text(question).trigger("input");
+            try {
+              await this.handle_send_message();
+            } finally {
+              $suggestion.attr("aria-disabled", "false");
+            }
+          }
+        );
+
         // Recording AI: add an explicit message-owned checkbox to voice bubbles.
         // This survives HTML serialization, paging, real-time events and refreshes.
         // The recording_features.js controller hydrates state and handles saving.
@@ -7996,6 +8431,7 @@ if (!is_deleted && type !== "info-message") {
         $recipient_element.append(`<div class='message-time'>${time}</div>`);
       }
     }
+
     return $recipient_element;
   }
 
@@ -8154,6 +8590,7 @@ if (!is_deleted && type !== "info-message") {
     this.$chat_actions.find(".message-send-button").css("display", "none");
 
     // ================= Handling with Mentions ===========================
+    let deferAIReply = false;
     if (
       this.profile.user != "Guest" &&
       !attachment &&
@@ -8166,6 +8603,9 @@ if (!is_deleted && type !== "info-message") {
       if (results.contributors.length > 0) {
         mention_users = await this.check_mentioned_user(results.contributors);
       }
+      // This message is the invitation that leads to the Add Contributor action.
+      // Do not let it trigger AI; the contributor's next real question can.
+      if (mention_users.length > 0) deferAIReply = true;
       if (results.mention_doctypes.length > 0) {
         mention_doctypes = await this.check_mention_doctypes(
           results.mention_doctypes
@@ -8260,10 +8700,7 @@ if (!is_deleted && type !== "info-message") {
           email: this.profile.user_email,
           is_first_message: this.is_first_message,
           attachment: attachment,
-          sub_channel:
-            this.last_active_sub_channel == chat_room
-              ? ""
-              : this.last_active_sub_channel,
+          sub_channel: this.getEffectiveSubChannel(chat_room),
           is_link: this.is_link,
           is_media: this.is_media,
           is_document: this.is_document,
@@ -8272,6 +8709,7 @@ if (!is_deleted && type !== "info-message") {
           chat_topic: topicReferenceTarget ? topicReferenceTarget.name : null,
           chat_topic_subject: topicReferenceTarget ? topicReferenceTarget.subject : null,
           topic_color: topicReferenceTarget ? topicReferenceTarget.color : null,
+          defer_ai_reply: deferAIReply,
         };
         this.last_chat_space_message = await send_message(message_info);
 
@@ -8285,7 +8723,7 @@ if (!is_deleted && type !== "info-message") {
           await add_reference_doctype(
             mention_doctypes,
             topicReferenceTarget.name,
-            this.last_active_sub_channel
+            this.getEffectiveSubChannel(chat_room)
           );
 
           this.mergeTopicReferencesLocally(
@@ -8301,7 +8739,7 @@ if (!is_deleted && type !== "info-message") {
        let results = await create_chat_topic(
             mention_doctypes,
             chat_room,
-            this.last_active_sub_channel
+            this.getEffectiveSubChannel(chat_room)
           );
 
           const createdTopicName = results?.[0]?.chat_topic || results?.[0]?.name;
@@ -8415,10 +8853,7 @@ if (!is_deleted && type !== "info-message") {
     email: this.profile.user_email,
     is_first_message: this.is_first_message,
     attachment: attachment,
-    sub_channel:
-      this.last_active_sub_channel == chat_room
-        ? ""
-        : this.last_active_sub_channel,
+    sub_channel: this.getEffectiveSubChannel(chat_room),
     is_link: this.is_link,
     is_media: this.is_media,
     is_document: this.is_document,
@@ -8443,7 +8878,7 @@ if (!is_deleted && type !== "info-message") {
     await add_reference_doctype(
       mention_doctypes,
       topicReferenceTarget.name,
-      this.last_active_sub_channel
+      this.getEffectiveSubChannel(chat_room)
     );
 
     this.mergeTopicReferencesLocally(
@@ -8474,7 +8909,7 @@ if (!is_deleted && type !== "info-message") {
   let results = await create_chat_topic(
     mention_doctypes,
     chat_room,
-    this.last_active_sub_channel
+    this.getEffectiveSubChannel(chat_room)
   );
 
   const createdTopicName = results?.[0]?.chat_topic || results?.[0]?.name || null;
@@ -8525,10 +8960,7 @@ if (!is_deleted && type !== "info-message") {
       email: this.profile.user_email,
       is_first_message: this.is_first_message,
       attachment: attachment,
-      sub_channel:
-        this.last_active_sub_channel == chat_room
-          ? ""
-          : this.last_active_sub_channel,
+      sub_channel: this.getEffectiveSubChannel(chat_room),
       is_link: this.is_link,
       is_media: this.is_media,
       is_document: this.is_document,
@@ -8539,6 +8971,7 @@ if (!is_deleted && type !== "info-message") {
       topic_color: finalOutgoingTopic ? finalOutgoingTopic.topic_color : null,
       is_screenshot: is_screenshot,
       reply_to_message_name: this.reply_to_message_name,
+      defer_ai_reply: deferAIReply,
     };
    
     this.last_chat_space_message = await send_message(message_info);
@@ -8595,10 +9028,7 @@ if (!is_deleted && type !== "info-message") {
       user: this.profile.user,
       room: chat_room,
       email: this.profile.user_email,
-      sub_channel:
-        this.last_active_sub_channel == chat_room
-          ? ""
-          : this.last_active_sub_channel,
+      sub_channel: this.last_active_sub_channel,
       message_type: "information",
       message_template_type: "Add User",
       chat_topic: this.chat_topic,
@@ -8614,6 +9044,8 @@ if (!is_deleted && type !== "info-message") {
       chat_room,
       old_sub_channel
     );
+    await this.setupOpenFlowButton();
+    this.refreshManualAIAction?.();
   }
 
   extract_mentions(message) {
@@ -9071,6 +9503,24 @@ async fetchTemplateSuggestions(textValue) {
   }
 
   async receive_message(res, time) {
+    const realtimeMessageId = res?.message_name ? String(res.message_name) : "";
+    if (realtimeMessageId) {
+      if (this.receivedRealtimeMessageIds?.has(realtimeMessageId)) return;
+      const alreadyRendered = this.$chat_space?.find("[data-message-name]").filter(function () {
+        return String($(this).attr("data-message-name")) === realtimeMessageId;
+      }).length;
+      if (alreadyRendered) {
+        this.receivedRealtimeMessageIds?.add(realtimeMessageId);
+        return;
+      }
+      this.receivedRealtimeMessageIds?.add(realtimeMessageId);
+      if (this.receivedRealtimeMessageIds.size > 1000) {
+        const oldest = this.receivedRealtimeMessageIds.values().next().value;
+        this.receivedRealtimeMessageIds.delete(oldest);
+      }
+    }
+
+    this._manualAIRefresh?.();
     this.messages_offset += 1;
     if (this.$chat_space_container.find(".date-line").length == 0) {
       this.$chat_space_container.prepend(
@@ -9607,6 +10057,7 @@ openMessageActionMenu({ $trigger, messageName, isMyMessage, isTextOnly }) {
       "fast"
     );
     this.setup_events();
+    this.refreshManualAIAction();
   }
 
   checkScrollCondition() {
@@ -9661,6 +10112,11 @@ openMessageActionMenu({ $trigger, messageName, isMyMessage, isTextOnly }) {
           me.contributors = await get_contributors(me.profile.room);
           me.add_tag_section(me.contributors, 1);
         }
+        if (me.profile.room_type !== "Contributor") {
+          me._manualAIKey = null;
+          await me.setupOpenFlowButton();
+          me.refreshManualAIAction?.();
+        }
       } else if (res.realtime_type == "send_message") {
         if (res.sender_email != me.profile.user_email) {
           if (
@@ -9695,10 +10151,12 @@ openMessageActionMenu({ $trigger, messageName, isMyMessage, isTextOnly }) {
         ) {
           mark_messsages_as_read(me.profile.user_email, me.profile.room);
         }
+        if (me._aiStatus && res.user === me._aiStatus.bot) me.clearAIStatus(res.user);
         if (!me.shouldAppendRealtimeMessage(res)) {
           return;
         }
         me.receive_message(res, get_time(res.send_date, me.profile.time_zone));
+        if (me.$aiStatus?.length) me.$chat_space_container.append(me.$aiStatus);
 
         const incomingTopic = res.chat_topic || res.topic || null;
         if (incomingTopic && !me.chat_topic_space && !me.is_topic_window && me.profile.room_type !== "Topic") {
@@ -9719,6 +10177,8 @@ openMessageActionMenu({ $trigger, messageName, isMyMessage, isTextOnly }) {
           me.add_member_again = 1;
         }
         await me.get_chat_members();
+        await me.setupOpenFlowButton();
+        me.refreshManualAIAction?.();
       } else if (res.realtime_type == "remove_group_member") {
         if (res.removed_user_email == me.profile.user_email) {
           me.$chat_actions.html(
@@ -9739,6 +10199,13 @@ openMessageActionMenu({ $trigger, messageName, isMyMessage, isTextOnly }) {
             (user) => user.email !== removed_member.email
           );
         }
+        // Membership changed: immediately discard stale AI actions and reload
+        // both the Flow workspace action and manual-response eligibility.
+        me.$manualAIAction?.hide();
+        me._manualAIKey = null;
+        await me.get_chat_members();
+        await me.setupOpenFlowButton();
+        me.refreshManualAIAction?.();
       } else if (res.realtime_type == "rename_group") {
         me.$chat_space
           .find(".chat-profile-name")
@@ -9767,6 +10234,8 @@ openMessageActionMenu({ $trigger, messageName, isMyMessage, isTextOnly }) {
             me.hideTypingIndicator(res.user);
           }
         }
+      } else if (res.realtime_type == "ai_status") {
+        me.handleAIStatus(res);
       } else if (res.realtime_type == "show_template") {
       
         
@@ -10067,6 +10536,7 @@ async rebuildMessage(messageName) {
         time: get_time(msg.send_date, this.profile.time_zone),
         type: message_type,
         sender: msg.sender,
+        sender_email: msg.sender_email,
         message_name: msg.message_name,
         message_template_type: msg.message_template_type,
         chat_topic: rebuiltTopicName,
@@ -10307,7 +10777,7 @@ async setupTypingIndicator(textValue) {
         user: user,
         room: room,
         is_typing: isTyping,
-        last_active_sub_channel: this.last_active_sub_channel,
+        last_active_sub_channel: this.getEffectiveSubChannel(room),
         text: textValue,
       },
     });
@@ -10547,7 +11017,7 @@ insertTemplateText (text) {
       message_type: "information",
       send_date: get_time(frappe.datetime.now_time(), this.profile.time_zone),
       message_template_type: "Set Topic",
-      sub_channel: this.last_active_sub_channel,
+      sub_channel: this.getEffectiveSubChannel(chat_channel),
       chat_topic: this.chat_topic,
     };
 
@@ -10571,7 +11041,7 @@ insertTemplateText (text) {
       message_type: "information",
       send_date: get_time(frappe.datetime.now_time(), this.profile.time_zone),
       message_template_type: "Remove Topic",
-      sub_channel: this.last_active_sub_channel,
+      sub_channel: this.getEffectiveSubChannel(chat_channel),
       chat_topic: this.chat_topic,
     };
 
@@ -10592,7 +11062,7 @@ insertTemplateText (text) {
       message_type: "information",
       send_date: get_time(frappe.datetime.now_time(), this.profile.time_zone),
       message_template_type: "Rename Topic",
-      sub_channel: this.last_active_sub_channel,
+      sub_channel: this.getEffectiveSubChannel(chat_channel),
       chat_topic: this.chat_topic,
     };
 
@@ -10617,7 +11087,7 @@ insertTemplateText (text) {
       message_type: "information",
       send_date: get_time(frappe.datetime.now_time(), this.profile.time_zone),
       message_template_type: "Add Doctype",
-      sub_channel: this.last_active_sub_channel,
+      sub_channel: this.getEffectiveSubChannel(chat_channel),
       chat_topic: this.chat_topic,
     };
 

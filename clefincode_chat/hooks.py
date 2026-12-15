@@ -293,3 +293,5 @@ fixtures = [
         ]
     }
 ]
+extend_bootinfo = "clefincode_chat.utils.flow_compat.boot_session"
+before_migrate = "clefincode_chat.utils.flow_compat.before_migrate"

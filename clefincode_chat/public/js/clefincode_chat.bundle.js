@@ -138,6 +138,8 @@ frappe.ErpnextChat = class {
   async setup_app() {
     const token = localStorage.getItem("guest_token") || "";
     const res = await get_settings(token);
+    // Select internal chat using the authenticated user type returned by the API.
+    res.is_admin = res.user_type === "system_user";
     this.res = res;
     this.is_desk = "desk" in frappe;
 
@@ -162,8 +164,11 @@ frappe.ErpnextChat = class {
           );
         }
       }
-    } else {
+    } else if (res.is_admin) {
       await this.create_app();
+    } else {
+      if (!res.enable_portal_support) return;
+      await this.create_chatbot();
     }
 
     if (typeof frappe.get_route === "function") {

@@ -21,98 +21,111 @@
   "platform_gateway",
   "pending_messages"
  ],
- "fields": [
-  {
-   "fieldname": "user",
-   "fieldtype": "Data",
-   "in_list_view": 1,
-   "label": "User"
-  },
-  {
-   "fieldname": "last_message_read",
-   "fieldtype": "Int",
-   "in_list_view": 1,
-   "label": "Last Message Read"
-  },
-  {
-   "default": "1",
-   "fieldname": "unread_messages",
-   "fieldtype": "Check",
-   "in_list_view": 1,
-   "label": "Unread Messages"
-  },
-  {
-   "fieldname": "platform",
-   "fieldtype": "Data",
-   "in_list_view": 1,
-   "label": "Platform"
-  },
-  {
-   "default": "0",
-   "fieldname": "active",
-   "fieldtype": "Check",
-   "in_list_view": 1,
-   "label": "Active"
-  },
-  {
-   "columns": 1,
-   "default": "0",
-   "fieldname": "is_removed",
-   "fieldtype": "Check",
-   "in_list_view": 1,
-   "label": "Is Removed"
-  },
-  {
-   "fieldname": "remove_date",
-   "fieldtype": "Datetime",
-   "in_list_view": 1,
-   "label": "Remove Date"
-  },
-  {
-   "columns": 1,
-   "default": "0",
-   "fieldname": "is_admin",
-   "fieldtype": "Check",
-   "in_list_view": 1,
-   "label": "Is Admin"
-  },
-  {
-   "fieldname": "channel_last_message_number",
-   "fieldtype": "Int",
-   "label": "Channel Last Message Number"
-  },
-  {
-   "fieldname": "profile_id",
-   "fieldtype": "Link",
-   "in_list_view": 1,
-   "label": "Profile Id",
-   "options": "ClefinCode Chat Profile"
-  },
-   {
-    "fieldname": "active_chat_topic",
-    "fieldtype": "Link",
-    "label": "Active Chat Topic",
-    "options": "ClefinCode Chat Topic"
-   },
-   {
-    "fieldname": "platform_profile",
-    "fieldtype": "Link",
-    "label": "Platform",
-    "options": "DocType"
-   },
-  {
-   "fieldname": "platform_gateway",
-   "fieldtype": "Dynamic Link",
-   "label": "Platform Gateway",
-   "options": "platform_profile"
-  },
-  {
-   "default": "0",
-   "fieldname": "pending_messages",
-   "fieldtype": "Int",
-   "label": "Pending Messages"
-  }
- ],
+  "fields": [
+    {
+      "fieldname": "user",
+      "fieldtype": "Data",
+      "in_list_view": 1,
+      "label": "User"
+    },
+    {
+      "fieldname": "last_message_read",
+      "fieldtype": "Int",
+      "in_list_view": 1,
+      "label": "Last Message Read"
+    },
+    {
+      "default": "1",
+      "fieldname": "unread_messages",
+      "fieldtype": "Check",
+      "in_list_view": 1,
+      "label": "Unread Messages"
+    },
+    {
+      "fieldname": "platform",
+      "fieldtype": "Data",
+      "in_list_view": 1,
+      "label": "Platform"
+    },
+    {
+      "default": "0",
+      "fieldname": "active",
+      "fieldtype": "Check",
+      "in_list_view": 1,
+      "label": "Active"
+    },
+    {
+      "columns": 1,
+      "default": "0",
+      "fieldname": "is_removed",
+      "fieldtype": "Check",
+      "in_list_view": 1,
+      "label": "Is Removed"
+    },
+    {
+      "fieldname": "remove_date",
+      "fieldtype": "Datetime",
+      "in_list_view": 1,
+      "label": "Remove Date"
+    },
+    {
+      "columns": 1,
+      "default": "0",
+      "fieldname": "is_admin",
+      "fieldtype": "Check",
+      "in_list_view": 1,
+      "label": "Is Admin"
+    },
+    {
+      "fieldname": "channel_last_message_number",
+      "fieldtype": "Int",
+      "label": "Channel Last Message Number"
+    },
+    {
+      "fieldname": "profile_id",
+      "fieldtype": "Link",
+      "in_list_view": 1,
+      "label": "Profile Id",
+      "options": "ClefinCode Chat Profile"
+    },
+    {
+      "fieldname": "active_chat_topic",
+      "fieldtype": "Link",
+      "label": "Active Chat Topic",
+      "options": "ClefinCode Chat Topic"
+    },
+    {
+      "fieldname": "platform_profile",
+      "fieldtype": "Link",
+      "label": "Platform",
+      "options": "DocType"
+    },
+    {
+      "fieldname": "platform_gateway",
+      "fieldtype": "Dynamic Link",
+      "label": "Platform Gateway",
+      "options": "platform_profile"
+    },
+    {
+      "default": "0",
+      "fieldname": "pending_messages",
+      "fieldtype": "Int",
+      "label": "Pending Messages"
+    },
+    {
+      "fieldname": "flow_added_by",
+      "fieldtype": "Link",
+      "label": "Flow Bot Added By",
+      "options": "User",
+      "hidden": 1
+    },
+    {
+      "fieldname": "flow_joined_at",
+      "fieldtype": "Datetime",
+      "label": "Flow Bot Joined At",
+      "hidden": 1
+    }
+  ],
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],

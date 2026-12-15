@@ -4220,3 +4220,49 @@ html[data-theme-mode="dark"] .chat-plus-menu {
   -webkit-mask-image: linear-gradient(to bottom, black 75%, transparent 100%);
   mask-image: linear-gradient(to bottom, black 75%, transparent 100%);
 }
+
+/* Flow Agent follow-up suggestions in ClefinCode Chat */
+.cc-flow-suggestions {
+  margin-top: 12px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-color, rgba(127, 127, 127, 0.22));
+}
+
+.cc-flow-suggestions-label {
+  margin-bottom: 7px;
+  color: var(--text-muted, #777);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cc-flow-suggestions-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.cc-flow-suggestion {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--border-color, #d9e0e7);
+  border-radius: 16px;
+  background: var(--control-bg, transparent);
+  color: var(--text-color, inherit) !important;
+  font-size: 12px;
+  line-height: 1.4;
+  text-decoration: none !important;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.cc-flow-suggestion:hover {
+  background: var(--bg-light-gray, rgba(127, 127, 127, 0.10));
+  border-color: var(--primary, #6c7ae0);
+}
+
+.cc-flow-suggestion[aria-disabled="true"] {
+  opacity: 0.55;
+  pointer-events: none;
+}
