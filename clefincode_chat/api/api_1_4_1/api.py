@@ -2433,9 +2433,84 @@ def _enqueue_flow_reply(msg, channel_doc, selected, execution_user, trigger="man
     return {"queued": True, "bot_profile_id": bot_profile_id, "execution_owner": bot_owner}
 
 
+def _provider_bot_members(channel_doc, msg):
+    """Select provider bots in the exact message scope, including contributors."""
+    if (getattr(msg, "only_receive_by", None)
+            or cint(getattr(msg, "is_deleted", 0))
+            or cint(getattr(msg, "ai_reply_deferred", 0))
+            or msg.message_type == "information" or _is_invitation_only_message(msg)
+            or channel_doc.type == "Guest" or channel_doc.chat_status == "Closed"):
+        return []
+    members = {}
+    sub_channel = getattr(msg, "sub_channel", None) or None
+    rows = [] if sub_channel else list(channel_doc.members or [])
+    rows.extend(row for row in (channel_doc.contributors or [])
+                if _contributor_matches_thread(row, channel_doc.name, sub_channel))
+    for row in rows:
+        profile_id = getattr(row, "profile_id", None)
+        if not profile_id or row.platform != "Chat" or cint(getattr(row, "is_removed", 0)):
+            continue
+        profile = frappe.db.get_value(
+            "ClefinCode Chat Profile", profile_id,
+            ["is_ai_bot", "is_deleted", "flow_agent", "ai_agent_profile"], as_dict=True,
+        )
+        if (profile and cint(profile.is_ai_bot) and not cint(profile.is_deleted)
+                and not profile.flow_agent and profile.ai_agent_profile):
+            members[profile_id] = row
+    return list(members.values())
+
+
+def _provider_message_sender(channel_doc, msg):
+    sender = getattr(msg, "sender_email", None)
+    if not sender or sender == "Guest" or sender != frappe.session.user:
+        return None
+    profile_id = get_profile_id(sender)
+    if not profile_id or cint(frappe.db.get_value("ClefinCode Chat Profile", profile_id, "is_ai_bot")):
+        return None
+    if frappe.db.exists("ClefinCode Chat Profile", msg.sender) and msg.sender != profile_id:
+        return None
+    _assert_flow_message_sender_and_membership(msg, channel_doc)
+    return profile_id
+
+
 def _queue_ai_replies_for_message(channel_doc, msg):
-    """Automatic replies are disabled, including after voice transcription."""
-    return
+    """Queue legacy provider bots; Flow bots retain manual-only execution."""
+    members = _provider_bot_members(channel_doc, msg)
+    if not members or not _provider_message_sender(channel_doc, msg):
+        return
+    for member in members:
+        frappe.enqueue(
+            "clefincode_chat.api.api_1_4_1.api.process_provider_ai_reply",
+            queue="default", timeout=900, enqueue_after_commit=True,
+            job_id=f"cc_provider_reply::{msg.name}::{member.profile_id}",
+            deduplicate=True, chat_message_name=msg.name,
+            bot_profile_id=member.profile_id,
+        )
+
+
+def process_provider_ai_reply(chat_message_name, bot_profile_id):
+    """Revalidate sender and membership in the worker before calling a provider."""
+    if not frappe.db.exists("ClefinCode Chat Message", chat_message_name):
+        return
+    msg = frappe.get_doc("ClefinCode Chat Message", chat_message_name)
+    channel = frappe.get_doc("ClefinCode Chat Channel", msg.chat_channel)
+    sender = _provider_message_sender(channel, msg)
+    if not sender:
+        return
+    member = next((row for row in _provider_bot_members(channel, msg)
+                   if row.profile_id == bot_profile_id), None)
+    if not member:
+        return
+    with _ai_redis_lock(
+        f"cc_ai_trigger:{frappe.local.site}:{msg.name}:{bot_profile_id}",
+        timeout=900, blocking_timeout=120,
+    ):
+        if not _ai_reply_already_exists(msg, bot_profile_id):
+            process_ai_reply_job(
+                member, sender, channel.name, msg,
+                is_contributor=(member.parentfield == "contributors"),
+                raise_on_error=True,
+            )
 
 
 def _friendly_ai_error(exc):
@@ -5687,16 +5762,14 @@ def get_contacts_for_adding_to_group(user_email , existing_members , existing_co
         ON User.name = Contact.user
     WHERE (
         ((User.enabled = 1 OR User.enabled IS NULL) AND ContactDetails.verified = 1)
-        OR (ChatProfile.is_ai_bot = 1 AND ChatProfile.is_deleted = 0 AND ChatProfile.flow_agent IS NOT NULL)
+        OR (ChatProfile.is_ai_bot = 1 AND ChatProfile.is_deleted = 0 AND (COALESCE(ChatProfile.flow_agent, '') != '' OR COALESCE(ChatProfile.ai_agent_profile, '') != ''))
     )
     AND ContactDetails.contact_info != %s
     AND ContactDetails.type = 'Chat'
     ORDER BY ChatProfile.creation DESC
     """
     if not flow_supported():
-        contacts_query = contacts_query.replace(
-            "OR (ChatProfile.is_ai_bot = 1 AND ChatProfile.is_deleted = 0 AND ChatProfile.flow_agent IS NOT NULL)", ""
-        ).replace("AND ContactDetails.contact_info != %s", "AND COALESCE(ChatProfile.flow_agent, '') = '' AND ContactDetails.contact_info != %s")
+        contacts_query = contacts_query.replace("AND ContactDetails.contact_info != %s", "AND COALESCE(ChatProfile.flow_agent, '') = '' AND ContactDetails.contact_info != %s")
     contacts_list = frappe.db.sql(contacts_query, (user_email,), as_dict=True)
    
     for contact in contacts_list:
@@ -8629,8 +8702,6 @@ def process_ai_reply_job(
     this request/job. Flow Session ownership then makes Flow tool callbacks run
     with that user's ERPNext permissions.
     """
-    if not flow_supported():
-        return
     import uuid
 
     worker_user = frappe.session.user
@@ -8723,6 +8794,8 @@ def process_ai_reply_job(
                                  message=f"Bot '{profile.name}' needs an AI Response profile.")
                 return
         else:
+            if not flow_supported():
+                return
             if not frappe.db.exists("Flow Agent", flow_agent_name):
                 frappe.throw(f"Flow Agent '{flow_agent_name}' selected in Chat Profile '{profile.name}' does not exist.")
             if not frappe.db.get_value("Flow Agent", flow_agent_name, "enabled"):
@@ -8751,12 +8824,16 @@ def process_ai_reply_job(
             # contain messages from before the bot joined. Build their context
             # only from messages strictly newer than their join timestamp.
             contributor_joined_at = getattr(member, "flow_joined_at", None)
+            if not contributor_joined_at and not flow_agent_name:
+                contributor_joined_at = getattr(member, "creation", None)
             if not contributor_joined_at:
                 log_ai_event(
                     "ai_skip", chat_message=msg.name, bot_profile=profile.name,
                     reason="contributor_missing_join_timestamp",
                 )
                 _finish_status("error", "Contributor membership has no join timestamp.")
+                return
+            if frappe.utils.get_datetime(msg.creation) <= frappe.utils.get_datetime(contributor_joined_at):
                 return
             scope = {
                 "summary_text": "",
@@ -9068,7 +9145,7 @@ def process_ai_reply_job(
             raise RuntimeError(f"Failed to save AI reply to message {msg.name}")
         _finish_status("done")
 
-        if ai_agent:
+        if ai_agent and not is_contributor:
             summarize_channel_if_needed(
                 channel, ai_agent.name, chat_topic=chat_topic,
                 sub_channel=sub_channel,
