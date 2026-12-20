@@ -1,5 +1,33 @@
 const moment1 = require("moment-timezone");
 
+// Keep the Desk CSRF token synchronized when Frappe rotates it (for example,
+// after another tab logs in). Socket.IO messages can arrive after that
+// rotation, and subsequent frappe.call() requests would otherwise use the
+// stale token and fail with CSRFTokenError.
+function register_chat_csrf_token_sync() {
+  if (typeof frappe === "undefined" || !frappe.realtime?.on) return;
+  if (frappe._clefincode_chat_csrf_sync_registered) return;
+
+  frappe._clefincode_chat_csrf_sync_registered = true;
+  frappe.realtime.on("csrf_generated", (payload = {}) => {
+    if (!payload.csrf_token) return;
+
+    // Ignore token rotations belonging to a different browser session when
+    // the current session id is exposed by this Frappe version.
+    const currentSid =
+      frappe.session?.sid ||
+      frappe.boot?.sid ||
+      (typeof frappe.get_cookie === "function" ? frappe.get_cookie("sid") : null);
+
+    if (payload.sid && currentSid && payload.sid !== currentSid) return;
+
+    frappe.csrf_token = payload.csrf_token;
+    if (frappe.boot) frappe.boot.csrf_token = payload.csrf_token;
+  });
+}
+
+register_chat_csrf_token_sync();
+
 function get_current_datetime() {
   let current_time = moment1();
   return current_time.format("YYYY-MM-DD HH:mm:ss");

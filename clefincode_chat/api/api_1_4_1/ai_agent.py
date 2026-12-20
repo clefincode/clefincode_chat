@@ -6,6 +6,7 @@ import time
 import requests
 import frappe
 from clefincode_chat.utils.flow_compat import flow_supported
+from clefincode_chat.utils.flow_approval import get_pending_flow_approval
 from frappe.utils import cint
 import tiktoken
 from frappe.model.document import Document
@@ -851,6 +852,8 @@ def call_flow_agent(
     existing_session=None,
     continuation_prompt=None,
     on_status=None,
+    on_session=None,
+    approval_mode="Auto",
 ):
     """Run a Flow Agent as the authenticated Chat user.
 
@@ -941,15 +944,35 @@ def call_flow_agent(
             if session_name:
                 break
     frappe.has_permission("Flow Agent", "read", agent_name, throw=True)
+
+    # For Chat-originated runs, Ask means approve by default. Convert it to
+    # Flow's native Auto-approve mode before starting the run, so tool calls do
+    # not pause for a second approval after the user has already instructed the
+    # assistant to proceed. The user can disable this by setting the session to
+    # Auto in Flow.
+    approval_mode = (approval_mode or "Auto").strip()
+    if approval_mode == "Ask for approval":
+        approval_mode = "Ask"
+    if approval_mode == "Ask":
+        approval_mode = "Auto-approve"
+    allowed_approval_modes = {"Auto", "Ask", "Auto-approve"}
+    if approval_mode not in allowed_approval_modes:
+        frappe.throw(
+            "Invalid Flow approval mode. Choose Auto, Ask for approval, or Auto-approve."
+        )
+
     if session_name:
         session = frappe.get_doc("Flow Session", session_name)
         session.check_permission("read")
+        # Apply the mode selected in Chat to the existing persistent session.
+        if getattr(session, "approval_mode", None) != approval_mode:
+            session.set_approval_mode(approval_mode)
     else:
         session = new_session(
             agent_name,
             title=session_title,
             source=source,
-            approval_mode="Auto-approve",
+            approval_mode=approval_mode,
         )
 
     if session.owner != authenticated_user:
@@ -958,6 +981,12 @@ def call_flow_agent(
             "The AI request was stopped for security.",
             exc=frappe.PermissionError,
         )
+
+    if on_session:
+        try:
+            on_session(session.name)
+        except Exception:
+            pass  # status persistence must never interrupt the Flow run
 
     # Snapshot the session boundary before adding this turn. Flow emits its
     # native follow-up chips as a `replies_suggested` entry with a `replies`
@@ -980,7 +1009,12 @@ def call_flow_agent(
         if on_status and status != last_status:
             last_status = status
             try:
-                on_status(status)
+                on_status(status, session)
+            except TypeError:
+                try:
+                    on_status(status)
+                except Exception:
+                    pass
             except Exception:
                 pass  # progress display must never break the run
 
@@ -991,7 +1025,20 @@ def call_flow_agent(
         run.reload()
         _notify(run.status)
 
-        if run.status in ("Completed", "Failed", "Denied", "Paused"):
+        if run.status == "Paused" and approval_mode == "Ask":
+            # Defensive compatibility for older callers that still pass Ask.
+            _notify("Awaiting approval")
+            time.sleep(0.5)
+            continue
+
+        if run.status == "Paused" and approval_mode == "Auto-approve":
+            frappe.throw(
+                "Flow paused even though Auto-approve is enabled. This may be an "
+                "older pending approval or a non-approval pause. Open the Flow "
+                "session to resolve the existing request."
+            )
+
+        if run.status in ("Completed", "Failed", "Denied"):
             if run.status != "Completed":
                 frappe.throw(
                     f"Flow Agent '{agent_name}' ended with status {run.status}: "

@@ -656,9 +656,10 @@ async setupOpenFlowButton() {
       quiet: true
     });
     const bots = response.message?.bots || [];
-    if (!bots.length) return;
-
     if (this._flowInfoRequestId !== requestId || !$section.closest(".chat-info").length) return;
+
+    this._chatFlowBots = bots;
+    if (!bots.length) return;
 
     if (chatTopic) {
       $("<div>").css({fontWeight: 600, textAlign: "start", marginBottom: "8px"})
@@ -676,13 +677,59 @@ async setupOpenFlowButton() {
       $("<div>").css({ fontSize: "11px", color: "var(--text-muted)" })
         .text(bot.session_name ? __("Flow Session") : __("Not yet created"))
         .appendTo($info);
+
+      // Approval mode is configured per bot conversation, not globally for
+      // every Flow Session owned by this user.
+      const $approval = $("<select>", { "aria-label": __("Flow approval mode") })
+        .addClass("form-control input-xs cc-flow-approval-mode")
+        .css({ width: "170px", maxWidth: "42%", flex: "0 0 auto", fontSize: "11px" });
+      [
+        ["Auto", __("Auto")],
+        ["Ask for approval", __("Ask for approval")],
+        ["Auto-approve", __("Auto-approve")]
+      ].forEach(([value, label]) => $("<option>", { value }).text(label).appendTo($approval));
+      $approval.val(bot.approval_mode || "Auto");
+      $approval.on("change", async () => {
+        const selectedMode = $approval.val();
+        $approval.prop("disabled", true);
+        try {
+          const saved = await frappe.call({
+            method: "clefincode_chat.api.api_1_4_1.api.set_chat_flow_approval_mode",
+            args: {
+              channel,
+              profile_id: bot.profile_id,
+              sub_channel: subChannel,
+              chat_topic: chatTopic,
+              approval_mode: selectedMode
+            },
+            freeze: true,
+            freeze_message: __("Updating Flow approval settings...")
+          });
+          if (saved.message?.approval_mode) {
+            $approval.val(saved.message.approval_mode);
+            bot.approval_mode = saved.message.approval_mode;
+            this._chatFlowBots = bots;
+          }
+          frappe.show_alert({ message: __("Flow approval mode updated."), indicator: "green" });
+        } catch (error) {
+          $approval.val(bot.approval_mode || "Auto");
+          frappe.msgprint({
+            title: __("Unable to update approval mode"),
+            message: error.message || __("The Flow approval mode could not be updated."),
+            indicator: "red"
+          });
+        } finally {
+          $approval.prop("disabled", false);
+        }
+      });
+
       const $button = $("<button>", { type: "button" })
         .addClass("cc-open-flow-btn")
         .css({ margin: 0 })
         .attr("title", __("Open this chat's Flow Session"))
         .text(__("Open in Flow"));
       $button.on("click", () => this.openChatFlowSessions([bot], { channel, subChannel, chatTopic }));
-      $row.append($info, $button).appendTo($section);
+      $row.append($info, $approval, $button).appendTo($section);
     });
     $section.show();
   } catch (error) {
@@ -802,6 +849,19 @@ ensureFlowChatStyles() {
     .cc-flow-markdown pre.is-copied::after { content: "Copied ✓"; color: var(--green-600, #16a34a); opacity: 1; }
     .cc-flow-markdown hr { border: 0; border-top: 1px solid var(--border-color, rgba(127,127,127,.25)); margin: 12px 0; }
     .cc-flow-markdown a { text-decoration: underline; text-underline-offset: 2px; }
+    .cc-flow-approval-toast { position: fixed; z-index: 1085; inset-block-start: 18px; inset-inline-end: 18px; display: flex; align-items: flex-start; gap: 11px; width: min(430px, calc(100vw - 36px)); padding: 13px 14px; border: 1px solid var(--orange-300, #fdba74); border-inline-start: 4px solid var(--orange-500, #f59e0b); border-radius: 11px; background: var(--card-bg, var(--fg-color, #fff)); color: var(--text-color, #222); box-shadow: 0 8px 28px rgba(0,0,0,.18); animation: cc-flow-toast-in .2s ease-out; }
+    .cc-flow-approval-toast.is-auto { border-color: var(--green-300, #86efac); border-inline-start-color: var(--green-500, #22c55e); }
+    .cc-flow-approval-toast-icon { flex: 0 0 22px; width: 22px; height: 22px; display: grid; place-items: center; border-radius: 50%; background: var(--orange-100, rgba(245,158,11,.14)); color: var(--orange-700, #b45309); font-size: 13px; font-weight: 800; }
+    .cc-flow-approval-toast.is-auto .cc-flow-approval-toast-icon { background: var(--green-100, rgba(34,197,94,.13)); color: var(--green-700, #15803d); }
+    .cc-flow-approval-toast-body { flex: 1 1 auto; min-width: 0; }
+    .cc-flow-approval-toast-title { font-size: 12px; font-weight: 700; line-height: 1.4; }
+    .cc-flow-approval-toast-text { margin-top: 4px; color: var(--text-muted, #6b7280); font-size: 11.5px; line-height: 1.5; }
+    .cc-flow-approval-toast-actions { display: flex; align-items: center; gap: 8px; margin-top: 9px; }
+    .cc-flow-approval-toast-open { border: 1px solid var(--border-color, #cbd5e1); border-radius: 16px; padding: 5px 11px; background: transparent; color: var(--text-color, inherit); font-size: 11px; font-weight: 600; cursor: pointer; }
+    .cc-flow-approval-toast-open:hover { border-color: var(--primary, #2490ef); color: var(--primary, #2490ef); }
+    .cc-flow-approval-toast-close { flex: 0 0 auto; border: 0; padding: 0 2px; background: transparent; color: var(--text-muted, #6b7280); font-size: 18px; line-height: 1; cursor: pointer; }
+    @keyframes cc-flow-toast-in { from { opacity: 0; transform: translateY(-7px); } to { opacity: 1; transform: translateY(0); } }
+    @media (max-width: 560px) { .cc-flow-approval-toast { inset-block-start: 10px; inset-inline: 10px; width: auto; } }
     .cc-ai-status { display: flex; align-items: flex-start; gap: 10px; margin: 8px 12px 12px; padding: 10px 12px; max-width: 78%; border: 1px solid var(--border-color, rgba(127,127,127,.25)); border-radius: 14px; border-top-left-radius: 4px; background: var(--subtle-fg, rgba(127,127,127,.07)); animation: cc-ai-in .18s ease-out; }
     .cc-ai-status .cc-ai-avatar { flex: 0 0 auto; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-size: 14px; color: #fff; background: linear-gradient(135deg, var(--primary, #2490ef), #7c5cff); }
     .cc-ai-status .cc-ai-title { font-size: 12px; font-weight: 600; color: var(--text-color, inherit); display: flex; align-items: center; gap: 8px; }
@@ -844,20 +904,133 @@ handleAIStatus(res) {
   if (!frappe.boot?.clefincode_chat_flow_supported) return;
   if (!res || res.channel !== this.getCurrentChatChannel()) return;
   if (res.chat_topic && this.chat_topic_space && res.chat_topic !== this.chat_topic_space) return;
+  if (res.state === "approval_mode_notice") { this.showFlowApprovalNotice(res); return; }
+  if (res.state === "awaiting_approval") {
+    this.clearAIStatus(res.bot_profile);
+    this.showFlowPendingApprovalNotice(res);
+    return;
+  }
   if (res.state === "done") { this.clearAIStatus(res.bot_profile); return; }
   this.showAIStatus(res);
   if (res.state === "error") this.refreshManualAIAction?.();
+}
+
+showFlowApprovalNotice(res) {
+  if (!res || !["Ask", "Ask for approval", "Auto-approve"].includes(res.approval_mode)) return;
+
+  const channel = res.channel || this.getCurrentChatChannel();
+  const messageName = res.message_name || "current";
+  const key = [channel, res.bot_profile || "flow", messageName, res.approval_mode].join(":");
+  if (this._flowApprovalNoticeKey === key) return;
+  this._flowApprovalNoticeKey = key;
+
+  if (this._flowApprovalToastTimer) {
+    clearTimeout(this._flowApprovalToastTimer);
+    this._flowApprovalToastTimer = null;
+  }
+  this.$flowApprovalToast?.remove();
+
+  // Chat converts Ask to Flow's Auto-approve mode before execution. Always
+  // describe the effective behavior, not the profile's original selection.
+  const $toast = $('<div class="cc-flow-approval-toast is-auto" role="status" aria-live="polite"></div>');
+  $('<span class="cc-flow-approval-toast-icon" aria-hidden="true"></span>')
+    .text("✓").appendTo($toast);
+  const $body = $('<div class="cc-flow-approval-toast-body"></div>').appendTo($toast);
+  $('<div class="cc-flow-approval-toast-title"></div>')
+    .text(__("Automatic approval is enabled"))
+    .appendTo($body);
+  $('<div class="cc-flow-approval-toast-text"></div>')
+    .text(__("All actions in this Flow session will be approved automatically. You do not need to approve each action. To change this behavior, open Flow and set Approval Mode to Auto."))
+    .appendTo($body);
+  const $actions = $('<div class="cc-flow-approval-toast-actions"></div>').appendTo($body);
+  const $open = $('<button type="button" class="cc-flow-approval-toast-open"></button>')
+    .text(__("Open Flow")).appendTo($actions);
+  const $close = $('<button type="button" class="cc-flow-approval-toast-close" aria-label="Close"></button>')
+    .text("×").appendTo($toast);
+
+  const dismiss = () => {
+    if (this._flowApprovalToastTimer) clearTimeout(this._flowApprovalToastTimer);
+    this._flowApprovalToastTimer = null;
+    $toast.fadeOut(160, () => $toast.remove());
+    if (this.$flowApprovalToast?.[0] === $toast[0]) this.$flowApprovalToast = null;
+  };
+  $close.on("click", dismiss);
+  $open.on("click", () => {
+    const currentChannel = channel || this.getCurrentChatChannel();
+    this.openChatFlowSessions?.(
+      [{
+        profile_id: res.bot_profile,
+        session_name: res.session_name || null,
+        label: res.bot_name || __("AI Assistant")
+      }],
+      {
+        channel: currentChannel,
+        subChannel: res.sub_channel || this.getEffectiveSubChannel(currentChannel),
+        chatTopic: res.chat_topic || this.chat_topic_space || null
+      }
+    );
+    dismiss();
+  });
+
+  this.$flowApprovalToast = $toast.appendTo(document.body);
+  this._flowApprovalToastTimer = setTimeout(dismiss, 9000);
+}
+
+showFlowPendingApprovalNotice(res) {
+  const channel = res.channel || this.getCurrentChatChannel();
+  const key = `pending:${channel}:${res.bot_profile || "flow"}:${res.message_name || "current"}`;
+  if (this._flowPendingApprovalNoticeKey === key) return;
+  this._flowPendingApprovalNoticeKey = key;
+  if (this._flowApprovalToastTimer) clearTimeout(this._flowApprovalToastTimer);
+  this.$flowApprovalToast?.remove();
+
+  const $toast = $('<div class="cc-flow-approval-toast" role="alert" aria-live="assertive"></div>');
+  $('<span class="cc-flow-approval-toast-icon" aria-hidden="true"></span>')
+    .text("!").appendTo($toast);
+  const $body = $('<div class="cc-flow-approval-toast-body"></div>').appendTo($toast);
+  $('<div class="cc-flow-approval-toast-title"></div>')
+    .text(__("An existing Flow action is still pending"))
+    .appendTo($body);
+  $('<div class="cc-flow-approval-toast-text"></div>')
+    .text(__("This request was already paused before automatic approval was enabled. Open Flow to resolve this one-time pending action. New actions will be approved automatically."))
+    .appendTo($body);
+  const $actions = $('<div class="cc-flow-approval-toast-actions"></div>').appendTo($body);
+  const $open = $('<button type="button" class="cc-flow-approval-toast-open"></button>')
+    .text(__("Open Flow")).appendTo($actions);
+  const $close = $('<button type="button" class="cc-flow-approval-toast-close" aria-label="Close"></button>')
+    .text("×").appendTo($toast);
+  const dismiss = () => {
+    if (this._flowApprovalToastTimer) clearTimeout(this._flowApprovalToastTimer);
+    this._flowApprovalToastTimer = null;
+    $toast.fadeOut(160, () => $toast.remove());
+    if (this.$flowApprovalToast?.[0] === $toast[0]) this.$flowApprovalToast = null;
+  };
+  $close.on("click", dismiss);
+  $open.on("click", () => {
+    this.openChatFlowSessions?.(
+      [{ profile_id: res.bot_profile, session_name: res.session_name || null,
+         label: res.bot_name || __("AI Assistant") }],
+      { channel, subChannel: res.sub_channel || this.getEffectiveSubChannel(channel),
+        chatTopic: res.chat_topic || this.chat_topic_space || null }
+    );
+    dismiss();
+  });
+  this.$flowApprovalToast = $toast.appendTo(document.body);
+  this._flowApprovalToastTimer = setTimeout(dismiss, 10000);
 }
 
 showAIStatus(res) {
   if (!frappe.boot?.clefincode_chat_flow_supported) return;
   if (!this.$chat_space_container?.length) return;
   const isError = res.state === "error";
+  const isAwaitingApproval = res.state === "awaiting_approval";
   const prev = this._aiStatus;
   const sameRun = prev && prev.bot === res.bot_profile && prev.message === res.message_name && prev.state !== "error";
   const since = sameRun ? prev.since
     : (res.started && Math.abs(Date.now() / 1000 - res.started) < 900 ? res.started * 1000 : Date.now());
   this._aiStatus = {bot: res.bot_profile, message: res.message_name, state: res.state, since,
+                    session_name: res.session_name || (sameRun ? prev?.session_name : null) || null,
+                    pending_approvals: res.pending_approvals || [],
                     shownAt: sameRun ? prev.shownAt : Date.now()};
 
   if (!this.$aiStatus?.length) this.$aiStatus = $('<div class="cc-ai-status" role="status" aria-live="polite">');
@@ -881,6 +1054,10 @@ showAIStatus(res) {
           args: {chat_message_name: res.message_name, bot_profile_id: res.bot_profile}});
       } catch (err) { btn.prop("disabled", false).text(__("Retry")); }
     });
+  } else if (isAwaitingApproval) {
+    // Approval decisions are handled in Flow; never render a pending-approval chat card.
+    this.clearAIStatus(res.bot_profile);
+    return;
   } else {
     this.$aiStatus.html(`<div class="cc-ai-avatar">✦</div><div><div class="cc-ai-title">${name}
       <span class="cc-ai-dots"><i></i><i></i><i></i></span></div><div class="cc-ai-sub"></div></div>`);
@@ -935,8 +1112,11 @@ refreshManualAIAction() {
         this.$manualAIAction?.empty().hide();
         return;
       }
+      // This endpoint only reads the latest message and Flow bot status.
+      // Use GET so a background status poll does not depend on a POST CSRF token.
       const r = await frappe.call({
         method: "clefincode_chat.api.api_1_4_1.api.get_manual_ai_state",
+        type: "GET",
         args: { channel, sub_channel: sub && sub !== channel ? sub : null, chat_topic: topic },
         quiet: true
       });
@@ -944,6 +1124,7 @@ refreshManualAIAction() {
       const bots = state.bots || [];
       // Restore / reconcile the live status from the server (page reloads, missed events).
       const working = bots.filter(b => b.state === "queued" || b.state === "running");
+      const awaitingApproval = bots.filter(b => b.state === "awaiting_approval");
       const failed = bots.filter(b => b.state === "failed");
       if (working.length) {
         const b = working[0];
@@ -957,12 +1138,21 @@ refreshManualAIAction() {
           this.showAIStatus({channel, bot_profile: b.profile_id, bot_name: b.label, state: "error",
                              detail: b.error, message_name: state.message_name});
         }
+      } else if (awaitingApproval.length) {
+        const b = awaitingApproval[0];
+        this.clearAIStatus(b.profile_id);
+        this.showFlowPendingApprovalNotice({
+          channel, bot_profile: b.profile_id, bot_name: b.label,
+          approval_mode: b.approval_mode || "Auto-approve",
+          state: "awaiting_approval", session_name: b.session_name,
+          message_name: state.message_name, detail: b.detail
+        });
       } else if (this._aiStatus && Date.now() - this._aiStatus.shownAt > 8000) {
         this.clearAIStatus();  // nothing running on the server any more
       }
       // Failed bots get their Retry inside the status row; working bots need no button.
       // Auto-reply bots need the manual button only as a fallback when nothing is running.
-      const buttonBots = bots.filter(b => !b.auto && b.state !== "queued" && b.state !== "running" && b.state !== "failed");
+      const buttonBots = bots.filter(b => !b.auto && b.state !== "queued" && b.state !== "running" && b.state !== "failed" && b.state !== "awaiting_approval");
       if (!buttonBots.length) {
         // Clear the old button identity as well as hiding it. Otherwise a
         // stale action can be reused if the next server response has the same
@@ -9034,11 +9224,12 @@ if (!is_deleted && type !== "info-message") {
       chat_topic: this.chat_topic,
     };
     await send_message(mention_message_info);
-    update_sub_channel_for_last_message(
+    const originalMessageName = this.last_chat_space_message || null;
+    await update_sub_channel_for_last_message(
       this.profile.user,
       this.profile.user_email,
       mentioned_users_emails,
-      this.last_chat_space_message,
+      originalMessageName,
       this.last_active_sub_channel,
       content,
       chat_room,
@@ -10162,6 +10353,11 @@ openMessageActionMenu({ $trigger, messageName, isMyMessage, isTextOnly }) {
         if (incomingTopic && !me.chat_topic_space && !me.is_topic_window && me.profile.room_type !== "Topic") {
          // me.setActiveMessageTopic(incomingTopic, res.chat_topic_subject || null);
           me.expandTopicMessages(incomingTopic);
+        }
+      } else if (res.realtime_type == "flow_bot_added") {
+        if (res.channel === me.getCurrentChatChannel()) {
+          await me.setupOpenFlowButton();
+          me.refreshManualAIAction?.();
         }
       } else if (res.realtime_type == "add_group_member") {
         if (
@@ -11288,7 +11484,7 @@ async function update_sub_channel_for_last_message(
   chat_room,
   old_sub_channel
 ) {
-  const res = frappe.call({
+  const res = await frappe.call({
     type: "POST",
     method:
       "clefincode_chat.api.api_1_4_1.api.update_sub_channel_for_last_message",
@@ -11296,7 +11492,9 @@ async function update_sub_channel_for_last_message(
       user: user,
       user_email: user_email,
       mentioned_users_emails: mentioned_users_emails,
-      last_chat_space_message: last_chat_space_message,
+      // The backend can safely recover this only when omitted, using an
+      // exact content + sender + room match.
+      last_chat_space_message: last_chat_space_message || null,
       last_active_sub_channel: last_active_sub_channel,
       content: content,
       chat_room: chat_room,

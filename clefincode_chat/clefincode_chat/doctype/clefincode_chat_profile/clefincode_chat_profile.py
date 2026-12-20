@@ -22,6 +22,11 @@ class ClefinCodeChatProfile(Document):
 
     def validate(self):
         if self.get("flow_agent") and flow_supported():
+            allowed_approval_modes = ("Auto", "Ask for approval", "Auto-approve")
+            approval_mode = self.get("flow_approval_mode") or "Auto"
+            if approval_mode not in allowed_approval_modes:
+                frappe.throw("Invalid Flow Approval Mode. Select Auto, Ask for approval, or Auto-approve.")
+            self.flow_approval_mode = approval_mode
             # A Flow Agent only makes sense on a bot profile; flow wins over the legacy profile.
             self.is_ai_bot = 1
             if not frappe.db.get_value("Flow Agent", self.flow_agent, "enabled"):

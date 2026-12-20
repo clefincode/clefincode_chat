@@ -28,6 +28,7 @@
     "support_channel",
     "ai_agent_profile",
     "flow_agent",
+    "flow_approval_mode",
     "flow_model",
     "instruction_tamplate",
     "instruction"
@@ -155,6 +156,15 @@
       "label": "Flow Agent",
       "description": "Select a Flow Agent to make this bot behave exactly like a Flow chat: the channel keeps one Flow Session, and the agent's own model, instructions and tools run unchanged.",
       "hidden": 1
+    },
+    {
+      "default": "Auto",
+      "depends_on": "eval:doc.is_ai_bot == 1 && doc.flow_agent",
+      "description": "Controls how the linked Flow Agent handles tool/action approvals when it responds in ClefinCode Chat channels.",
+      "fieldname": "flow_approval_mode",
+      "fieldtype": "Select",
+      "label": "Flow Approval Mode",
+      "options": "Auto\nAsk for approval\nAuto-approve"
     },
     {
       "fieldname": "flow_model",

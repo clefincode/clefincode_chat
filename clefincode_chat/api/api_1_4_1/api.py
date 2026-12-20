@@ -1437,7 +1437,7 @@ def _ai_status_recipients(channel_doc, msg):
     return users
 
 
-def _publish_ai_status(channel_doc, msg, bot_profile_id, state, bot_name=None, detail=None):
+def _publish_ai_status(channel_doc, msg, bot_profile_id, state, bot_name=None, detail=None, approval_mode=None, session_name=None):
     """Tell the open chat windows what the bot is doing (queued/running/error/done).
 
     Sent on the same realtime event the chat window already listens to, with a
@@ -1456,6 +1456,8 @@ def _publish_ai_status(channel_doc, msg, bot_profile_id, state, bot_name=None, d
             "state": state,
             "detail": detail,
             "started": _get_ai_state(msg.name, bot_profile_id).get("started"),
+            "session_name": session_name or _get_ai_state(msg.name, bot_profile_id).get("session_name"),
+            "approval_mode": _chat_approval_mode_label(approval_mode) if approval_mode else None,
         }
         event = sub_channel or channel_doc.name
         owner = frappe.session.user
@@ -1560,6 +1562,8 @@ def _get_flow_bot_candidates_for_message(channel_doc, msg):
             "state": ai_state.get("state"),
             "started": ai_state.get("started"),
             "error": ai_state.get("error"),
+            "detail": ai_state.get("detail"),
+            "session_name": ai_state.get("session_name"),
         })
 
     return flow_bots
@@ -1721,7 +1725,7 @@ def _manual_ai_latest_matches(msg):
     return bool(profile and not cint(frappe.db.get_value("ClefinCode Chat Profile", profile, "is_ai_bot")))
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET"])
 def get_manual_ai_state(channel, sub_channel=None, chat_topic=None):
     if not flow_supported():
         return {"bots": []}
@@ -1904,6 +1908,23 @@ def add_flow_bot_to_group(channel, profile_id, role):
     )
     return {"added": True, "profile_id": profile_id, "role": role,
             "added_by": current_user, "joined_at": str(joined_at)}
+
+
+def _flow_session_approval_mode(value):
+    """Translate Chat's display label to the exact Flow Session select value."""
+    value = (value or "Auto").strip()
+    if value == "Ask for approval":
+        value = "Ask"
+    if value not in ("Auto", "Ask", "Auto-approve"):
+        frappe.throw("Invalid approval mode. Choose Auto, Ask for approval, or Auto-approve.")
+    return value
+
+
+def _chat_approval_mode_label(value):
+    """Translate Flow's stored value back to the label displayed in Chat."""
+    value = (value or "Auto").strip()
+    return "Ask for approval" if value == "Ask" else value
+
 
 
 def _is_flow_contributor_membership(membership):
@@ -2100,7 +2121,7 @@ def get_chat_flow_sessions(channel, sub_channel=None, chat_topic=None):
         is_active = member in active_rows
         profile = frappe.db.get_value(
             "ClefinCode Chat Profile", profile_id,
-            ["name", "full_name", "is_ai_bot", "flow_agent"], as_dict=True,
+            ["name", "full_name", "is_ai_bot", "flow_agent", "flow_approval_mode"], as_dict=True,
         )
         # Opening the native Flow workspace is reserved for the user who added
         # this bot to the group. Only that user can request AI replies.
@@ -2141,8 +2162,16 @@ def get_chat_flow_sessions(channel, sub_channel=None, chat_topic=None):
         if not is_active and not session_name:
             continue
         seen.add(identity)
+        approval_mode = (profile.get("flow_approval_mode") or "Auto")
+        if session_name:
+            try:
+                approval_mode = frappe.db.get_value("Flow Session", session_name, "approval_mode") or approval_mode
+            except Exception:
+                pass
+        approval_mode = _chat_approval_mode_label(approval_mode)
         bots.append({
             "active": is_active,
+            "approval_mode": approval_mode,
             "profile_id": profile.name,
             "label": profile.full_name or profile.name,
             "flow_agent": profile.flow_agent,
@@ -2185,7 +2214,10 @@ def get_or_create_chat_flow_session(channel, profile_id, sub_channel=None, chat_
         if session.source == "Trigger":
             session.source = "Manual"
             session.save(ignore_permissions=True)
-            session.set_approval_mode("Auto")
+            profile_mode = frappe.db.get_value(
+                "ClefinCode Chat Profile", profile_id, "flow_approval_mode"
+            ) or "Auto"
+            session.set_approval_mode(_flow_session_approval_mode(profile_mode))
         return {"session_name": session.name, "created": False, "profile_id": profile_id}
 
     # Rebuild the eligible membership set on the server. Never trust a profile_id
@@ -2265,7 +2297,6 @@ def get_or_create_chat_flow_session(channel, profile_id, sub_channel=None, chat_
         if session.source == "Trigger":
             session.source = "Manual"
             session.save(ignore_permissions=True)
-            session.set_approval_mode("Auto")
     else:
         from frappe.flow.lib.session import new_session
         # This is a user-facing Flow conversation, not a background trigger.
@@ -2275,7 +2306,7 @@ def get_or_create_chat_flow_session(channel, profile_id, sub_channel=None, chat_
             flow_agent_name,
             title=session_title,
             source="Manual",
-            approval_mode="Auto",
+            approval_mode=_flow_session_approval_mode(profile.get("flow_approval_mode") or "Auto"),
         )
         created = True
 
@@ -2292,6 +2323,38 @@ def get_or_create_chat_flow_session(channel, profile_id, sub_channel=None, chat_
         "label": profile.full_name or profile.name,
         "flow_agent": flow_agent_name,
     }
+
+
+@frappe.whitelist()
+def set_chat_flow_approval_mode(channel, profile_id, approval_mode, sub_channel=None, chat_topic=None):
+    """Update approval behaviour for this user's Flow Session in this Chat scope."""
+    if not flow_supported():
+        frappe.throw("Frappe Flow is not available.")
+
+    allowed = ("Auto", "Ask for approval", "Auto-approve")
+    approval_mode = (approval_mode or "").strip()
+    if approval_mode not in allowed:
+        frappe.throw("Invalid approval mode. Choose Auto, Ask for approval, or Auto-approve.")
+
+    result = get_or_create_chat_flow_session(
+        channel=channel,
+        profile_id=profile_id,
+        sub_channel=sub_channel,
+        chat_topic=chat_topic,
+    )
+    session_name = result.get("session_name")
+    if not session_name:
+        frappe.throw("Unable to resolve the Flow Session for this Chat channel.")
+
+    session = frappe.get_doc("Flow Session", session_name)
+    session.check_permission("write")
+    if session.owner != frappe.session.user:
+        frappe.throw("You cannot change approval settings for another user's Flow Session.", exc=frappe.PermissionError)
+
+    flow_mode = _flow_session_approval_mode(approval_mode)
+    session.set_approval_mode(flow_mode)
+    frappe.db.commit()
+    return {"session_name": session.name, "approval_mode": _chat_approval_mode_label(flow_mode)}
 
 
 @frappe.whitelist()
@@ -3502,7 +3565,59 @@ def mark_messsages_as_read(user, channel=None, parent_channel=None):
 
 # ==========================================================================================
 @frappe.whitelist()
-def update_sub_channel_for_last_message(user , user_email , mentioned_users_emails , last_chat_space_message , last_active_sub_channel , content , chat_room , old_sub_channel = None):
+def update_sub_channel_for_last_message(
+    user,
+    user_email,
+    mentioned_users_emails,
+    last_chat_space_message=None,
+    last_active_sub_channel=None,
+    content=None,
+    chat_room=None,
+    old_sub_channel=None,
+):
+    # Older or mismatched frontend bundles may omit last_chat_space_message.
+    # Recover only an exact message match from the same room and sender.
+    if not last_chat_space_message:
+        if not all([user_email, chat_room, content]):
+            frappe.throw(
+                _("Cannot move the mentioned message: message ID or message content is missing.")
+            )
+
+        matches = frappe.get_all(
+            "ClefinCode Chat Message",
+            filters={
+                "chat_channel": chat_room,
+                "sender_email": user_email,
+                "content": content,
+            },
+            fields=["name"],
+            order_by="send_date desc",
+            limit=2,
+        )
+        if len(matches) != 1:
+            frappe.throw(
+                _(
+                    "Cannot identify the original message uniquely. "
+                    "Refresh ClefinCode Chat and send the mention again."
+                )
+            )
+        last_chat_space_message = matches[0].name
+
+    # Verify that the message belongs to the requesting user and room.
+    message_identity = frappe.db.get_value(
+        "ClefinCode Chat Message",
+        last_chat_space_message,
+        ["chat_channel", "sender_email"],
+        as_dict=True,
+    )
+    if (
+        not message_identity
+        or message_identity.chat_channel != chat_room
+        or message_identity.sender_email != user_email
+    ):
+        frappe.throw(_("The selected message does not belong to this user and chat room."))
+
+
     # frappe.db.set_value("ClefinCode Chat Channel" , chat_room , "last_message" , content)
     # frappe.db.set_value("ClefinCode Chat Channel" , last_active_sub_channel , "last_message" , content)
     
@@ -8714,6 +8829,7 @@ def process_ai_reply_job(
 
     trace_id = uuid.uuid4().hex[:12]
     status_ctx = {}  # filled once the bot is known; drives the live UI status
+    flow_approval_mode = None
 
     def _finish_status(state, detail=None):
         """Publish the final UI state and clear/mark the cached bot state."""
@@ -8721,10 +8837,21 @@ def process_ai_reply_job(
             return
         if state == "error":
             _set_ai_state(msg.name, status_ctx["bot"], "failed", error=detail)
+        elif state == "awaiting_approval":
+            _set_ai_state(
+                msg.name, status_ctx["bot"], "awaiting_approval",
+                detail=detail,
+                session_name=status_ctx.get("flow_session"),
+                approval_mode=_chat_approval_mode_label(flow_approval_mode) if flow_approval_mode else None,
+            )
         else:
             _set_ai_state(msg.name, status_ctx["bot"], None)
-        _publish_ai_status(status_ctx["channel_doc"], msg, status_ctx["bot"], state,
-                           bot_name=status_ctx["label"], detail=detail)
+        _publish_ai_status(
+            status_ctx["channel_doc"], msg, status_ctx["bot"], state,
+            bot_name=status_ctx["label"], detail=detail,
+            approval_mode=flow_approval_mode,
+            session_name=status_ctx.get("flow_session"),
+        )
 
     try:
         if msg.message_type == "information":
@@ -9018,9 +9145,33 @@ def process_ai_reply_job(
             ).encode()).hexdigest()
 
             def _on_flow_status(flow_status):
-                _set_ai_state(msg.name, profile.name, "running", flow_status=flow_status)
-                _publish_ai_status(status_ctx["channel_doc"], msg, profile.name, "running",
-                                   bot_name=status_ctx["label"], detail=flow_status)
+                if flow_status in ("Paused", "Awaiting approval"):
+                    approval_detail = (
+                        "An existing Flow action is still pending from before automatic approval was enabled. "
+                        "Open the Flow session to resolve this one-time pending request. New actions are auto-approved."
+                        if flow_approval_mode == "Auto-approve" else
+                        "This action is waiting for your approval. Open the Flow session to review the request."
+                    )
+                    _set_ai_state(
+                        msg.name, profile.name, "awaiting_approval",
+                        flow_status=flow_status, detail=approval_detail,
+                        session_name=status_ctx.get("flow_session"),
+                        approval_mode=_chat_approval_mode_label(flow_approval_mode) if flow_approval_mode else None,
+                    )
+                    _publish_ai_status(
+                        status_ctx["channel_doc"], msg, profile.name, "awaiting_approval",
+                        bot_name=status_ctx["label"], detail=approval_detail,
+                        approval_mode=flow_approval_mode,
+                        session_name=status_ctx.get("flow_session"),
+                    )
+                else:
+                    _set_ai_state(msg.name, profile.name, "running", flow_status=flow_status)
+                    _publish_ai_status(
+                        status_ctx["channel_doc"], msg, profile.name, "running",
+                        bot_name=status_ctx["label"], detail=flow_status,
+                        approval_mode=flow_approval_mode,
+                        session_name=status_ctx.get("flow_session"),
+                    )
 
             _on_flow_status("Queued")
             with _ai_redis_lock(f"cc_flow_session:{frappe.local.site}:{lock_key}", timeout=900, blocking_timeout=120):
@@ -9028,6 +9179,34 @@ def process_ai_reply_job(
                     status_ctx["channel_doc"], profile, conversation_scope,
                     "Contributor" if is_contributor else "Member",
                 )
+                flow_approval_mode = (getattr(profile, "flow_approval_mode", None) or "Auto")
+                if existing_flow_session:
+                    flow_approval_mode = (
+                        frappe.db.get_value("Flow Session", existing_flow_session, "approval_mode")
+                        or flow_approval_mode
+                    )
+                flow_approval_mode = _flow_session_approval_mode(flow_approval_mode)
+                # In ClefinCode Chat, "Ask for approval" is approve-by-default:
+                # Flow must automatically approve every tool action. A user who
+                # wants the native per-action approval gate can switch the Flow
+                # Session to "Auto" before the next run.
+                if flow_approval_mode == "Ask":
+                    flow_approval_mode = "Auto-approve"
+                status_ctx["flow_session"] = existing_flow_session
+
+                # Show a temporary UI notice before Flow runs. This is a realtime
+                # status event only; it is never saved as a chat message.
+                if flow_approval_mode in ("Ask", "Auto-approve"):
+                    _publish_ai_status(
+                        status_ctx["channel_doc"], msg, profile.name, "approval_mode_notice",
+                        bot_name=status_ctx["label"],
+                        approval_mode=flow_approval_mode,
+                        session_name=existing_flow_session,
+                    )
+
+                def _remember_flow_session(session_name):
+                    status_ctx["flow_session"] = session_name
+
                 flow_result = call_flow_agent(
                     flow_agent_name,
                     flow_prompt,
@@ -9043,8 +9222,22 @@ def process_ai_reply_job(
                     continuation_prompt=continuation_prompt,
                     existing_session=existing_flow_session,
                     on_status=_on_flow_status,
+                    on_session=_remember_flow_session,
+                    approval_mode=flow_approval_mode,
                 )
                 if isinstance(flow_result, dict):
+                    if flow_result.get("pending_approval"):
+                        status_ctx["flow_session"] = flow_result.get("session_name")
+                        _finish_status(
+                            "awaiting_approval",
+                            (
+                                "An existing Flow action is still pending from before automatic approval was enabled. "
+                                "Open the Flow session to resolve this one-time pending request. New actions are auto-approved."
+                                if flow_approval_mode == "Auto-approve" else
+                                "This action is waiting for your approval. Open the Flow session to review the request."
+                            ),
+                        )
+                        return
                     reply = flow_result.get("response") or ""
                     flow_suggestions = flow_result.get("suggestions") or []
                 else:

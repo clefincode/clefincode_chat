@@ -4266,3 +4266,31 @@ html[data-theme-mode="dark"] .chat-plus-menu {
   opacity: 0.55;
   pointer-events: none;
 }
+
+
+/* Keep chat panel geometry stable when dynamic AI/approval cards are inserted. */
+.chat-window,
+.chat-element,
+.chat-space {
+  overflow-anchor: none;
+}
+
+.chat-space {
+  min-height: 0;
+}
+
+.chat-space .chat-space-container {
+  flex: 1 1 0%;
+  min-height: 0;
+  height: auto !important;
+  overflow-y: auto;
+  overflow-anchor: none;
+  box-sizing: border-box;
+}
+
+.chat-space .cc-ai-status {
+  flex: 0 0 auto;
+  width: fit-content;
+  max-width: min(78%, 100%);
+  box-sizing: border-box;
+}
