@@ -13777,3 +13777,33 @@ def get_channel_topics(chat_channel, topic_status=None, limit=10, offset=0, quer
         "has_more": next_offset < total_count,
         "topics": topics,
     }
+# same as  Calculate_unread_messages but this is for guest to not add (allow_guest=true)
+@frappe.whitelist(allow_guest=True)
+def calculate_unread_messages_for_guest(channel,token):
+    profile_details = validate_token(token)
+    if not profile_details:
+        frappe.throw("Invalid or unauthorized token.")
+    unread_messages = 0
+    channel_profile = frappe.db.get_value("ClefinCode Chat Channel",channel,["chat_profile"])
+    
+
+    # Get unread messages only for guest-type channels
+    results = frappe.db.sql("""
+        SELECT 
+            ChatChannel.name AS room,
+            ChatChannel.last_message_number - ChatChannelUser.last_message_read AS user_unread_messages
+        FROM `tabClefinCode Chat Channel` AS ChatChannel
+        INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser  
+            ON ChatChannelUser.parent = ChatChannel.name
+        WHERE ChatChannel.type = 'Guest' AND ChatChannelUser.profile_id = %s
+    """, (channel_profile,), as_dict=True)
+
+
+    if results:
+        for room in results:
+            if room.user_unread_messages and room.user_unread_messages > 0:
+                unread_messages += 1
+                
+
+    return {"unread_messages": unread_messages}
+
