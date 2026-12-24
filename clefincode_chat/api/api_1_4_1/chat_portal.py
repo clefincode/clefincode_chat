@@ -101,6 +101,18 @@ def send(content, room, sender, sender_email, send_date, respondent_user,
     channel_doc.modified_date = send_date
     channel_doc.save(ignore_permissions = True)
     frappe.db.commit()
+
+    # Start the AI support workflow for the newly saved guest message.
+    # AI dispatch is optional and must never prevent normal chat delivery.
+    try:
+        from clefincode_chat.api.api_1_4_1.support_ai import queue_guest_message
+        queue_guest_message(room, new_message.name)
+    except Exception:
+        frappe.log_error(
+            frappe.get_traceback(),
+            "AI Support Assistant dispatch failed",
+        )
+
     for member in channel_doc.members:
                     results["room"] = room
                     results["send_date"] = convert_utc_to_user_timezone(send_date, get_user_timezone(member.user)["results"][0]["time_zone"])

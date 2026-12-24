@@ -1568,35 +1568,107 @@ def _get_flow_bot_candidates_for_message(channel_doc, msg):
 
     return flow_bots
 
+def _get_verified_chat_profile_for_email(email):
+    """Return the unique verified, non-support Chat profile for an email."""
 
+    rows = frappe.db.sql("""
+        SELECT DISTINCT
+            p.name,
+            p.full_name
+        FROM `tabClefinCode Chat Profile Contact Details` cd
+        INNER JOIN `tabClefinCode Chat Profile` p
+            ON p.name = cd.parent
+        WHERE LOWER(TRIM(cd.contact_info)) = LOWER(TRIM(%s))
+          AND cd.type = 'Chat'
+          AND cd.verified = 1
+          AND COALESCE(p.is_support, 0) = 0
+          AND COALESCE(p.is_guest, 0) = 0
+    """, (email,), as_dict=True)
+
+    if len(rows) > 1:
+        frappe.throw(
+            "This email is associated with multiple verified Chat Profiles.",
+            exc=frappe.PermissionError
+        )
+
+    return rows[0] if rows else None
 def _verify_flow_message_sender(msg, channel_doc, candidate_user):
-    """Verify the real message author independently from the delegated bot owner.
-
-    sender_email may be absent on older/imported Chat messages. In that case,
-    the authenticated request identity is accepted only when its Chat Profile
-    matches the persisted message.sender value.
     """
+    Verify the message author.
+
+    Supports both:
+    - Chat Profile ID stored in msg.sender
+    - Profile full_name stored in msg.sender (legacy behavior)
+
+    The sender email must belong to the verified Chat Profile.
+    """
+
     candidate_user = (candidate_user or "").strip()
+
     if not candidate_user or candidate_user in ("Guest", "Administrator"):
-        frappe.throw("A valid authenticated Chat message sender is required.", exc=frappe.PermissionError)
+        frappe.throw(
+            "A valid authenticated Chat message sender is required.",
+            exc=frappe.PermissionError
+        )
 
-    stored_sender = (getattr(msg, "sender_email", None) or "").strip()
-    if stored_sender and stored_sender != candidate_user:
-        frappe.throw("The authenticated user does not match the persisted Chat message author.", exc=frappe.PermissionError)
+    stored_sender = (
+        getattr(msg, "sender_email", None) or ""
+    ).strip()
 
-    stored_profile = (getattr(msg, "sender", None) or "").strip()
-    candidate_profile = get_profile_id(candidate_user)
-    if stored_profile and candidate_profile and frappe.db.exists("ClefinCode Chat Profile", stored_profile) and stored_profile != candidate_profile:
-        frappe.throw("The authenticated user does not match the Chat message profile.", exc=frappe.PermissionError)
-    if not stored_sender and not (stored_profile and candidate_profile == stored_profile):
-        frappe.throw("The queued Chat message sender could not be verified.", exc=frappe.PermissionError)
+    if (
+        stored_sender
+        and stored_sender.casefold() != candidate_user.casefold()
+    ):
+        frappe.throw(
+            "The authenticated user does not match the persisted Chat message author.",
+            exc=frappe.PermissionError
+        )
+
+    stored_profile = (
+        getattr(msg, "sender", None) or ""
+    ).strip()
+
+    profile = _get_verified_chat_profile_for_email(candidate_user)
+
+    candidate_profile = profile.name if profile else None
+
+    if stored_profile and candidate_profile:
+
+        profile_full_name = (profile.full_name or "").strip()
+
+        valid_sender_values = {
+            candidate_profile.casefold(),
+            profile_full_name.casefold(),
+        }
+
+        if stored_profile.casefold() not in valid_sender_values:
+            frappe.throw(
+                "The message sender does not match the verified Chat Profile.",
+                exc=frappe.PermissionError
+            )
+
+    if not stored_sender and not (
+        stored_profile
+        and candidate_profile == stored_profile
+    ):
+        frappe.throw(
+            "The queued Chat message sender could not be verified.",
+            exc=frappe.PermissionError
+        )
 
     previous_user = frappe.session.user
+
     try:
         frappe.set_user(candidate_user)
-        _assert_flow_message_sender_and_membership(msg, channel_doc)
+
+        _assert_flow_message_sender_and_membership(
+            msg,
+            channel_doc
+        )
+
     finally:
         frappe.set_user(previous_user)
+
     return candidate_user
 
 
@@ -1738,6 +1810,32 @@ def get_manual_ai_state(channel, sub_channel=None, chat_topic=None):
     _assert_flow_message_sender_and_membership(msg, doc)
     if not _manual_ai_latest_matches(msg):
         return {"bots": []}
+
+    # A voice message is not ready for an AI reply until its transcript has
+    # been saved. The UI polls this endpoint, so the Generate button appears
+    # automatically after transcription reaches Completed.
+    if cint(getattr(msg, "is_voice_clip", 0)):
+        transcription_status = (getattr(msg, "audio_status", None) or "Not Processed").strip()
+        try:
+            from clefincode_chat.api.api_1_4_1.audio_features import transcript_from_content
+            transcript = transcript_from_content(getattr(msg, "content", ""))
+        except Exception:
+            frappe.log_error(frappe.get_traceback(), "Manual Flow AI voice transcript check failed")
+            return {
+                "message_name": msg.name,
+                "bots": [],
+                "waiting_for_transcription": True,
+                "transcription_status": transcription_status,
+            }
+
+        if transcription_status != "Completed" or not (transcript or "").strip():
+            return {
+                "message_name": msg.name,
+                "bots": [],
+                "waiting_for_transcription": True,
+                "transcription_status": transcription_status,
+            }
+
     return {"message_name": msg.name, "bots": _get_flow_bot_candidates_for_message(doc, msg)}
 
 
@@ -10592,12 +10690,15 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
     
    
     create_folder_if_not_exists(DEFAULT_FOLDER,"Home/Attachments")
-    save_folder = folder or DEFAULT_FOLDER
     try:
         from packaging import version
         frappe_version = frappe.__version__
 
         doc = frappe.get_doc(doctype, name)
+
+        # CIC_PDF_AUTHORIZATION
+        doc.check_permission("read")
+        doc.check_permission("print")
 
         if version.parse(frappe_version) < version.parse("15.0.0"):
             frappe.local.lang = lang or "en"
@@ -10606,7 +10707,7 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
             frappe.flags.current_letterhead = letterhead
             created_letterhead_flag = True
 
-            original_ignore = frappe.flags.get('ignore_permissions', False)
+        previous_permission = frappe.flags.get("ignore_permissions")
         frappe.flags.ignore_permissions = True
         try:
             html = frappe.get_print(
@@ -10617,7 +10718,7 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
                 no_letterhead=0
             )
         finally:
-            frappe.flags.ignore_permissions = original_ignore  
+            frappe.flags.ignore_permissions = previous_permission
         site_url = frappe.utils.get_url()
 
         # Convert all src="/..." to src="https://your-site.com/..."
@@ -10637,7 +10738,7 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
             "--margin-bottom", "20mm",
             "--margin-left", "10mm",
             "--margin-right", "10mm",
-            "--enable-local-file-access",
+            "--disable-local-file-access",
             html_file.name,
             pdf_file.name
         ]
@@ -10647,7 +10748,8 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True
+            text=True,
+            timeout=60
         )
 
         if result.returncode != 0:
@@ -10975,6 +11077,7 @@ def generate_pdf_with_getpdf(
 
     
     
+    previous_permission = frappe.flags.get("ignore_print_permissions")
     frappe.flags.ignore_print_permissions = True
     try:
         html = frappe.get_print(
@@ -10985,7 +11088,7 @@ def generate_pdf_with_getpdf(
             no_letterhead=0
         )
     finally:
-        frappe.flags.ignore_print_permissions = False
+        frappe.flags.ignore_print_permissions = previous_permission
        
 
     
@@ -13777,3 +13880,48 @@ def get_channel_topics(chat_channel, topic_status=None, limit=10, offset=0, quer
         "has_more": next_offset < total_count,
         "topics": topics,
     }
+# ==========================================================================================
+@frappe.whitelist(allow_guest=True)
+def mark_messsages_as_read_for_guest(token,channel = None, parent_channel = None):
+    profile_details = validate_token(token)
+    if not profile_details:
+        frappe.throw("Invalid or unauthorized token.")
+    channel_doc = frappe.db.get_value("ClefinCode Chat Channel", channel, ["last_message_number", "type","chat_profile"], as_dict=True)
+    last_message_number = channel_doc.last_message_number
+    chat_profile = channel_doc.chat_profile
+    frappe.db.sql("""
+        UPDATE `tabClefinCode Chat Channel User`
+        SET last_message_read = %s, unread_messages = 0
+        WHERE profile_id = %s AND parent = %s
+    """, (last_message_number, chat_profile, channel))
+# ==========================================================================================
+# ==========================================================================================
+# same as  Calculate_unread_messages but this is for guest to not add (allow_guest=true)
+@frappe.whitelist(allow_guest=True)
+def calculate_unread_messages_for_guest(channel,token):
+    profile_details = validate_token(token)
+    if not profile_details:
+        frappe.throw("Invalid or unauthorized token.")
+    unread_messages = 0
+    channel_profile = frappe.db.get_value("ClefinCode Chat Channel",channel,["chat_profile"])
+    
+
+    # Get unread messages only for guest-type channels
+    results = frappe.db.sql("""
+        SELECT 
+            ChatChannel.name AS room,
+            ChatChannel.last_message_number - ChatChannelUser.last_message_read AS user_unread_messages
+        FROM `tabClefinCode Chat Channel` AS ChatChannel
+        INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser  
+            ON ChatChannelUser.parent = ChatChannel.name
+        WHERE ChatChannel.type = 'Guest' AND ChatChannelUser.profile_id = %s
+    """, (channel_profile,), as_dict=True)
+
+
+    if results:
+        for room in results:
+            if room.user_unread_messages and room.user_unread_messages > 0:
+                unread_messages += 1
+                
+
+    return {"unread_messages": unread_messages}

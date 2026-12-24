@@ -1122,6 +1122,14 @@ refreshManualAIAction() {
       });
       const state = r.message || {};
       const bots = state.bots || [];
+      // Voice messages stay in a waiting state until the server has saved a
+      // completed transcript. The 5-second poll will reveal the action button
+      // as soon as get_manual_ai_state returns the eligible Flow bots.
+      if (state.waiting_for_transcription) {
+        this._manualAIKey = null;
+        this.$manualAIAction?.empty().hide();
+        return;
+      }
       // Restore / reconcile the live status from the server (page reloads, missed events).
       const working = bots.filter(b => b.state === "queued" || b.state === "running");
       const awaitingApproval = bots.filter(b => b.state === "awaiting_approval");
@@ -1152,7 +1160,13 @@ refreshManualAIAction() {
       }
       // Failed bots get their Retry inside the status row; working bots need no button.
       // Auto-reply bots need the manual button only as a fallback when nothing is running.
-      const buttonBots = bots.filter(b => !b.auto && b.state !== "queued" && b.state !== "running" && b.state !== "failed" && b.state !== "awaiting_approval");
+      // Only Flow Agent bots use the manual Generate AI Response action.
+      // AI Agent Profile bots respond automatically through the provider queue.
+      // The server also enforces ownership; this is an additional UI guard.
+      const buttonBots = bots.filter(b => b.flow_agent &&
+        b.execution_owner === frappe.session.user && !b.auto &&
+        b.state !== "queued" && b.state !== "running" &&
+        b.state !== "failed" && b.state !== "awaiting_approval");
       if (!buttonBots.length) {
         // Clear the old button identity as well as hiding it. Otherwise a
         // stale action can be reused if the next server response has the same
@@ -1189,13 +1203,30 @@ refreshManualAIAction() {
               this._manualAIKey = null;       // rebuilt if the run ends without a reply
               this.$manualAIAction.hide();    // the live status row takes over
               setTimeout(() => { buttons.prop("disabled", false); button.text(label); }, 195000);
-            } catch (e) { buttons.prop("disabled", false); button.text(label); }
+            } catch (e) {
+              console.error("[Manual AI Response] Trigger failed:", e, {
+                status: e?.status,
+                statusText: e?.statusText,
+                responseText: e?.responseText,
+                responseJSON: e?.responseJSON
+              });
+              buttons.prop("disabled", false);
+              button.text(label);
+            }
           });
           this.$manualAIAction.append(button);
         });
       }
       this.$manualAIAction.show();
-    } catch (e) { console.error("[Manual AI Response] Error:", e); this.$manualAIAction?.hide(); }
+    } catch (e) {
+      console.error("[Manual AI Response] State request failed:", e, {
+        status: e?.status,
+        statusText: e?.statusText,
+        responseText: e?.responseText,
+        responseJSON: e?.responseJSON
+      });
+      this.$manualAIAction?.hide();
+    }
     finally { this._manualAIRefreshing = false; }
   };
   this._manualAIRefresh = refresh;
@@ -5153,7 +5184,7 @@ if (app && app.is_webview) {
       this.$chat_actions.find(".type-message").on("keyup", function (e) {
         me.toggle_voice_clip_icon();
 
-        const ql_mention_list_container = me.type_message_input.quill.is_open;
+        const ql_mention_list_container = !!me.type_message_input?.quill?.is_open;
         if (e.which === 13) {
           e.preventDefault();
           if (ql_mention_list_container == 1) {
@@ -5701,6 +5732,147 @@ async setup_messages(messages_list) {
 
     this.resolvePendingReplies();
     this.hydrateReactionsForMessages(messages_list);
+    this.startSupportAIPendingPoll();
+  }
+
+  startSupportAIPendingPoll() {
+    const isGuestSupport = this.profile?.room_type === "Guest" || this.profile?.room_type === "Guest Channel" || this.profile?.type === "Guest";
+    // The API enforces the configured support role. Do not require is_admin:
+    // ordinary support agents are allowed to review pending replies too.
+    if (!isGuestSupport || !this.profile?.room) return;
+
+    if (this._supportAIPollTimer) clearInterval(this._supportAIPollTimer);
+    const refresh = async () => {
+      if (!this.$chat_space_container?.length || !document.body.contains(this.$chat_space_container[0])) {
+        // A message rerender can replace the container; do not permanently stop
+        // polling because the wrapper was temporarily detached.
+        return;
+      }
+      if (this._supportAIPollBusy) return;
+      this._supportAIPollBusy = true;
+      try {
+        const result = await frappe.call({
+          method: "clefincode_chat.api.api_1_4_1.support_ai.get_support_ai_state",
+          args: { channel: this.profile.room },
+          quiet: true
+        });
+        const pending = result.message?.pending;
+        const remainingSeconds = Number(result.message?.remaining_seconds);
+        const $old = this.$chat_space_container.find(".cc-support-ai-review-card");
+        if (!pending) {
+          $old.remove();
+          this._supportAIPendingName = null;
+          return;
+        }
+
+        const updateCountdown = ($card, secondsValue = remainingSeconds, paused = Boolean(result.message?.paused)) => {
+          const seconds = Number.isFinite(Number(secondsValue))
+            ? Math.max(0, Math.ceil(Number(secondsValue)))
+            : 4;
+          // Keep the live countdown inside the primary action so support can
+          // see exactly how much time remains before automatic delivery.
+          $card.find(".cc-support-ai-countdown").text(`(${seconds}s)`);
+          const $pause = $card.find(".cc-support-ai-pause");
+          $pause
+            .attr("aria-pressed", paused ? "true" : "false")
+            .attr("aria-label", paused ? __("Resume automatic sending") : __("Pause automatic sending"))
+            .attr("title", paused ? __("Resume") : __("Pause"))
+            .html(paused
+              ? '<i class="fa fa-play" aria-hidden="true"></i>'
+              : '<i class="fa fa-pause" aria-hidden="true"></i>')
+            .toggleClass("btn-warning", paused)
+            .toggleClass("btn-outline-secondary", !paused);
+        };
+
+        // Polling continues every 500ms. Update the visible countdown even
+        // when the pending reply itself has not changed.
+        if (this._supportAIPendingName === pending.name && $old.length) {
+          updateCountdown($old, remainingSeconds, Boolean(result.message?.paused));
+          return;
+        }
+        $old.remove();
+        this._supportAIPendingName = pending.name;
+
+        const $card = $(`
+          <div class="cc-support-ai-review-card" role="status" data-reply="${frappe.utils.escape_html(pending.name)}"
+            style="margin:12px 16px;padding:12px;border:1px solid var(--border-color,#d1d8dd);border-left:4px solid var(--primary,#2490ef);border-radius:8px;background:var(--card-bg,#fff);">
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+              <strong>${__("AI suggested reply")}</strong>
+            </div>
+            <div class="cc-support-ai-response" style="white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:10px;"></div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-xs btn-success cc-support-ai-approve">
+                ${__("send")} <span class="cc-support-ai-countdown" aria-live="off" style="margin-left:3px;font-weight:700;"></span>
+              </button>
+              <button type="button" class="btn btn-xs btn-secondary cc-support-ai-cancel">${__("Cancel")}</button>
+              <button type="button" class="btn btn-xs btn-outline-secondary cc-support-ai-pause" aria-label="${__("Pause automatic sending")}" title="${__("Pause")}" aria-pressed="false" style="min-width:30px;padding:4px 8px;">
+                <i class="fa fa-pause" aria-hidden="true"></i>
+              </button>
+            </div>
+          </div>`);
+        $card.find(".cc-support-ai-response").text(pending.response || "");
+        updateCountdown($card);
+        // The review card belongs to the visible conversation, not Chat Info
+        // and not the composer. Append it to the message stream itself.
+        this.$chat_space_container.append($card);
+        scroll_to_bottom(this.$chat_space_container);
+
+        const decide = async (decision) => {
+          $card.find("button").prop("disabled", true);
+          try {
+            const response = await frappe.call({
+              method: "clefincode_chat.api.api_1_4_1.support_ai.decide_support_ai_reply",
+              args: { reply_name: pending.name, decision }
+            });
+            const status = response.message?.status;
+            if (decision === "cancel" && status === "Cancelled") {
+              $card.remove();
+              this._supportAIPendingName = null;
+            } else if (status === "Approved") {
+              $card.remove();
+              this._supportAIPendingName = null;
+            } else {
+              $card.find("button").prop("disabled", false);
+            }
+          } catch (error) {
+            $card.find("button").prop("disabled", false);
+            frappe.show_alert({message: __("Could not process the AI reply decision."), indicator: "red"});
+          }
+        };
+        $card.find(".cc-support-ai-approve").on("click", () => decide("approve"));
+        $card.find(".cc-support-ai-cancel").on("click", () => decide("cancel"));
+        $card.find(".cc-support-ai-pause").on("click", async () => {
+          const $button = $card.find(".cc-support-ai-pause");
+          const currentlyPaused = $button.attr("aria-pressed") === "true";
+          $button.prop("disabled", true);
+          try {
+            const pauseResult = await frappe.call({
+              method: "clefincode_chat.api.api_1_4_1.support_ai.set_support_ai_reply_pause",
+              args: { reply_name: pending.name, paused: currentlyPaused ? 0 : 1 },
+              quiet: true
+            });
+            const state = pauseResult.message || {};
+            if (state.status === "Pending") {
+              updateCountdown($card, state.remaining_seconds, Boolean(state.paused));
+            } else {
+              $card.remove();
+              this._supportAIPendingName = null;
+            }
+          } catch (error) {
+            frappe.show_alert({message: __("Could not pause or resume the AI reply timer."), indicator: "red"});
+          } finally {
+            $button.prop("disabled", false);
+          }
+        });
+      } catch (error) {
+        // Keep polling alive, but expose the reason in the browser console for diagnosis.
+        console.error("[ClefinCode Chat] Could not load pending AI support reply:", error);
+      } finally {
+        this._supportAIPollBusy = false;
+      }
+    };
+    refresh();
+    this._supportAIPollTimer = setInterval(refresh, 500);
   }
     getTopicColor(topicName = "", dbColor = null) {
       if (!topicName) return dbColor || null;

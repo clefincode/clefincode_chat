@@ -72,12 +72,18 @@ export default class TypeMessageInput {
         const method =
           "clefincode_chat.api.api_1_4_1.api.get_names_for_mentions";
 
-        const values = await frappe.xcall(method, {
-          search_term: search_term,
-          room: chat_space.profile.room,
-        });
+        try {
+          const values = await frappe.xcall(method, {
+            search_term: search_term || "",
+            room: chat_space.profile.room,
+          });
 
-        renderList(values, search_term);
+          // The API now returns ClefinCode Chat Profiles (not only Frappe Users).
+          renderList(Array.isArray(values) ? values : [], search_term || "");
+        } catch (error) {
+          console.error("Unable to load chat profiles for @ mentions:", error);
+          renderList([], search_term || "");
+        }
       }, 300),
       renderItem(item) {
         const value = item.value;

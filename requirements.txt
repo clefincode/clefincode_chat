@@ -10,3 +10,4 @@ openai
 faster-whisper>=1.2,<2
 cryptography~=46.0.3
 pyOpenSSL==25.3.0
+av==18.1.1

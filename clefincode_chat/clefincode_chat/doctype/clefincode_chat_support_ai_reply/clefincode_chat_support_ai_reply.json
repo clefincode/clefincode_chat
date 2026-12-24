@@ -1,0 +1,119 @@
+{
+  "doctype": "DocType",
+  "name": "ClefinCode Chat Support AI Reply",
+  "module": "ClefinCode Chat",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "track_changes": 1,
+  "field_order": [
+    "chat_channel",
+    "source_message",
+    "bot_profile",
+    "response",
+    "status",
+    "decision_by",
+    "decision_at",
+    "sent_message",
+    "auto_send_at",
+    "auto_send_paused",
+    "auto_send_remaining_seconds"
+  ],
+  "fields": [
+    {
+      "fieldname": "chat_channel",
+      "fieldtype": "Link",
+      "label": "Chat Channel",
+      "options": "ClefinCode Chat Channel",
+      "reqd": 1,
+      "in_list_view": 1
+    },
+    {
+      "fieldname": "source_message",
+      "fieldtype": "Link",
+      "label": "Guest Message",
+      "options": "ClefinCode Chat Message",
+      "reqd": 1,
+      "unique": 1
+    },
+    {
+      "fieldname": "bot_profile",
+      "fieldtype": "Link",
+      "label": "AI Bot Profile",
+      "options": "ClefinCode Chat Profile",
+      "reqd": 1
+    },
+    {
+      "fieldname": "response",
+      "fieldtype": "Long Text",
+      "label": "Proposed Response",
+      "reqd": 1
+    },
+    {
+      "fieldname": "status",
+      "fieldtype": "Select",
+      "label": "Status",
+      "options": "Pending\nSending\nApproved\nCancelled\nFailed",
+      "default": "Pending",
+      "reqd": 1,
+      "in_list_view": 1
+    },
+    {
+      "fieldname": "decision_by",
+      "fieldtype": "Link",
+      "label": "Decision By",
+      "options": "User",
+      "read_only": 1
+    },
+    {
+      "fieldname": "decision_at",
+      "fieldtype": "Datetime",
+      "label": "Decision At",
+      "read_only": 1
+    },
+    {
+      "fieldname": "sent_message",
+      "fieldtype": "Link",
+      "label": "Sent Message",
+      "options": "ClefinCode Chat Message",
+      "read_only": 1
+    },
+    {
+      "fieldname": "auto_send_at",
+      "fieldtype": "Datetime",
+      "label": "Auto Send At",
+      "read_only": 1
+    },
+    {
+      "fieldname": "auto_send_paused",
+      "fieldtype": "Check",
+      "label": "Auto Send Paused",
+      "default": "0",
+      "read_only": 1
+    },
+    {
+      "fieldname": "auto_send_remaining_seconds",
+      "fieldtype": "Float",
+      "label": "Auto Send Remaining Seconds",
+      "default": "0",
+      "read_only": 1
+    }
+  ],
+  "permissions": [
+    {
+      "role": "System Manager",
+      "read": 1,
+      "write": 1,
+      "create": 1,
+      "delete": 1
+    },
+    {
+      "role": "Chat Administrator",
+      "read": 1,
+      "write": 1,
+      "create": 1
+    }
+  ],
+  "sort_field": "creation",
+  "sort_order": "DESC"
+}

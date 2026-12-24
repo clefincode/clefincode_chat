@@ -809,7 +809,116 @@ save_all_contacts(dialog) {
         
 
         this.$chat_info.append(guest_sections);
+        this.setupSupportAIPanel();
       }
+  }
+
+  async setupSupportAIPanel() {
+    const channel = this.chat_space?.profile?.room;
+    if (!channel || this.roomtype !== "Guest") return;
+
+    try {
+      const state = await frappe.call({
+        method: "clefincode_chat.api.api_1_4_1.support_ai.get_support_ai_state",
+        args: { channel }
+      });
+      const data = state.message || {};
+      const bots = Array.isArray(data.bots) ? data.bots : [];
+      const options = bots.map((bot) => {
+        const value = frappe.utils.escape_html(bot.name || "");
+        const label = frappe.utils.escape_html(bot.full_name || bot.name || "");
+        return `<option value="${value}">${label}</option>`;
+      }).join("");
+      const panel = $(`
+        <div class="p-3 chat-info-section cc-support-ai-panel">
+          <div class="font-weight-bold mb-2">${__("AI Support Assistant")}</div>
+          <div class="small text-muted mb-2">${__("AI responses are reviewed for 4 seconds. Approve or cancel a suggested reply during this time; otherwise it is sent automatically.")}</div>
+          <label class="small font-weight-bold mb-1" for="cc-support-ai-profile">${__("ClefinCode Chat Profile")}</label>
+          <select id="cc-support-ai-profile" class="form-control form-control-sm cc-support-ai-profile">
+            <option value="">${__("Select an AI bot profile")}</option>${options}
+          </select>
+          <div class="small text-muted mt-1 cc-support-ai-profile-hint"></div>
+          <div class="d-flex align-items-center justify-content-between mt-3 mb-2">
+            <span class="small">${__("Enable assistant")}</span>
+            <input type="checkbox" class="cc-support-ai-enabled" ${data.enabled ? "checked" : ""}>
+          </div>
+          <div class="small text-muted mb-2">${__("Pending AI replies and review buttons appear in the conversation.")}</div>
+          <div class="small text-muted cc-support-ai-status" aria-live="polite"></div>
+        </div>`);
+
+      const $closeSection = this.$chat_info.find(".close-channel").closest(".chat-info-section");
+      if ($closeSection.length) $closeSection.before(panel);
+      else this.$chat_info.append(panel);
+
+      const $profile = panel.find(".cc-support-ai-profile");
+      $profile.val(data.bot_profile || "");
+      const updateHint = () => {
+        const selected = bots.find((bot) => bot.name === $profile.val());
+        panel.find(".cc-support-ai-profile-hint").text(
+          selected ? (selected.flow_agent
+            ? __("Flow Agent: {0}", [selected.flow_agent])
+            : selected.ai_agent_profile
+              ? __("AI Agent Profile: {0}", [selected.ai_agent_profile])
+              : __("This profile needs a Flow Agent or an AI Response Agent Profile."))
+          : __("Choose a profile connected to an enabled Flow Agent or an AI Response Agent Profile.")
+        );
+      };
+      updateHint();
+
+      let saving = false;
+      const save = async () => {
+        if (saving) return;
+        saving = true;
+        const enabled = panel.find(".cc-support-ai-enabled").is(":checked") ? 1 : 0;
+        const bot_profile = $profile.val() || "";
+        try {
+          await frappe.call({
+            method: "clefincode_chat.api.api_1_4_1.support_ai.save_support_ai_settings",
+            args: { channel, enabled, bot_profile }
+          });
+          panel.find(".cc-support-ai-status").text(__("Settings saved"));
+          updateHint();
+          // Start/restart polling immediately when settings are enabled.
+          this.chat_space?.startSupportAIPendingPoll?.();
+        } catch (error) {
+          panel.find(".cc-support-ai-status").text(
+            error?.message || __("Could not save settings. Check the selected bot configuration.")
+          );
+          frappe.show_alert({message: __("Could not save AI Support settings."), indicator: "red"});
+        } finally {
+          saving = false;
+        }
+      };
+      $profile.on("change", () => { updateHint(); save(); });
+      panel.find(".cc-support-ai-enabled").on("change", save);
+
+      // The Guest Info panel and conversation share the same channel state.
+      this.chat_space?.startSupportAIPendingPoll?.();
+      clearInterval(this._supportAIPoll);
+      this._supportAIPoll = setInterval(async () => {
+        if (!panel.closest("body").length) {
+          clearInterval(this._supportAIPoll);
+          return;
+        }
+        try {
+          const latest = await frappe.call({
+            method: "clefincode_chat.api.api_1_4_1.support_ai.get_support_ai_state",
+            args: { channel }
+          });
+          const current = latest.message || {};
+          if (current.bot_profile && current.bot_profile !== $profile.val()) {
+            $profile.val(current.bot_profile);
+            updateHint();
+          }
+          const checked = !!Number(current.enabled);
+          panel.find(".cc-support-ai-enabled").prop("checked", checked);
+        } catch (error) {
+          // The server enforces support-role permissions for this panel.
+        }
+      }, 2000);
+    } catch (error) {
+      // Hide controls from users who do not have the configured support role.
+    }
   }
 
   setup_events() {

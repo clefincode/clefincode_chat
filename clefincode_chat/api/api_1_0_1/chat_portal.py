@@ -76,7 +76,20 @@ def send(content , room , sender , sender_email , send_date , respondent_user):
     channel_doc.last_message = content
     channel_doc.modified_date = send_date
     channel_doc.save(ignore_permissions = True)
-    frappe.db.commit()  
+    frappe.db.commit()
+
+    # The website creates the Guest channel and sends its first message through
+    # this legacy API version. Dispatch the same support-AI workflow used by
+    # api_1_4_1.chat_portal.send; otherwise the first guest message never gets
+    # an AI response (only later messages do).
+    try:
+        from clefincode_chat.api.api_1_4_1.support_ai import queue_guest_message
+        queue_guest_message(room, new_message.name)
+    except Exception:
+        frappe.log_error(
+            frappe.get_traceback(),
+            "AI Support Assistant dispatch failed (legacy guest portal)",
+        )
 
     frappe.publish_realtime(event= room , message=results, user = respondent_user)
     frappe.publish_realtime(event= "new_chat_notification", message= results, user = respondent_user)

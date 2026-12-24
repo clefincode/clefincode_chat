@@ -46,6 +46,9 @@ class MentionBlot extends Embed {
 			is_doctype: domNode.dataset.isDoctype,
 			doctype: domNode.dataset.doctype,
 			link: domNode.dataset.link || null,
+			is_chat_profile: domNode.dataset.isChatProfile == "1",
+			has_user: domNode.dataset.hasUser == "1" ? 1 : 0,
+			profile_id: domNode.dataset.profileId || null,
 			denotationChar: domNode.dataset.denotationChar,
 			isGroup: domNode.dataset.isGroup,
 		};

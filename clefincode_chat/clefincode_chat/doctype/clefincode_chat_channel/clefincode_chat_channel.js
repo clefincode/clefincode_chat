@@ -5,6 +5,9 @@ frappe.ui.form.on("ClefinCode Chat Channel", {
         frm.set_query("transcription_agent", () => ({
             filters: { agent_purpose: "Audio Transcription" },
         }));
+        frm.set_query("support_ai_bot", () => ({
+            filters: { is_ai_bot: 1 },
+        }));
     },
     after_save(frm) {
         // Reflect changes from the Desk form in any already-open chat window.

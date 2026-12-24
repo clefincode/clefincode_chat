@@ -51,6 +51,10 @@
     "audio_settings_section",
     "transcription_agent",
     "show_transcript",
+    "support_ai_section",
+    "support_ai_enabled",
+    "support_ai_bot",
+    "support_ai_execution_user",
     "section_break_fuzta",
     "members",
     "contributors",
@@ -172,6 +176,38 @@
       "label": "Show Transcripts Under Voice Messages",
       "default": "0",
       "description": "Show available voice transcripts below messages in this channel."
+    },
+    {
+      "fieldname": "support_ai_section",
+      "fieldtype": "Section Break",
+      "label": "Automated Support Responder",
+      "depends_on": "eval: doc.type == \"Guest\""
+    },
+    {
+      "fieldname": "support_ai_enabled",
+      "fieldtype": "Check",
+      "label": "Enable AI Support Assistant",
+      "default": "1",
+      "depends_on": "eval: doc.type == \"Guest\"",
+      "description": "When disabled, the assistant will not generate or send replies in this channel."
+    },
+    {
+      "fieldname": "support_ai_bot",
+      "fieldtype": "Link",
+      "label": "AI Support Assistant",
+      "options": "ClefinCode Chat Profile",
+      "depends_on": "eval: doc.type == \"Guest\"",
+      "description": "Select a Chat Profile with Is AI Bot enabled. Defaults from ClefinCode Chat Settings."
+    },
+    {
+      "fieldname": "support_ai_execution_user",
+      "fieldtype": "Link",
+      "label": "AI Support Execution User",
+      "options": "User",
+      "hidden": 1,
+      "read_only": 1,
+      "no_copy": 1,
+      "description": "Delegated enabled System User used to execute a Flow Agent for Guest support replies."
     },
     {
       "fieldname": "section_break_fuzta",

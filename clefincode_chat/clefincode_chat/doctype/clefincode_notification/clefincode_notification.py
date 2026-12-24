@@ -883,7 +883,6 @@ def trigger_notifications(method="daily"):
 
 
 
-@frappe.whitelist(allow_guest=True)
 def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
     import subprocess
     import tempfile
@@ -912,6 +911,10 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
 
         # Load document
         doc = frappe.get_doc(doctype, name)
+
+        # CIC_PDF_AUTHORIZATION
+        doc.check_permission("read")
+        doc.check_permission("print")
         frappe.logger().info(f"[PDF] Generating PDF via wkhtmltopdf for {doctype} {name}")
 
         # Apply language settings
@@ -925,17 +928,20 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
         if letterhead:
             frappe.flags.current_letterhead = letterhead
             created_letterhead_flag = True
-        frappe.flags.ignore_print_permissions = True
-        #  Render print HTML with letterhead enabled
-        html = frappe.get_print(
-            doctype,
-            name,
-            print_format=format,
-            doc=doc,
-            no_letterhead=0,
+        previous_print_permission = frappe.flags.get("ignore_print_permissions")
+        try:
+            frappe.flags.ignore_print_permissions = True
+            #  Render print HTML with letterhead enabled
+            html = frappe.get_print(
+                doctype,
+                name,
+                print_format=format,
+                doc=doc,
+                no_letterhead=0,
            
-        )
-        frappe.flags.ignore_print_permissions = False
+            )
+        finally:
+            frappe.flags.ignore_print_permissions = previous_print_permission
 
         #  Convert relative paths → absolute URLs
         site_url = frappe.utils.get_url()
@@ -957,7 +963,7 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
             "--margin-bottom", "20mm",
             "--margin-left", "10mm",
             "--margin-right", "10mm",
-            "--enable-local-file-access",
+            "--disable-local-file-access",
             html_file.name,
             pdf_file.name
         ]
@@ -967,7 +973,8 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True
+            text=True,
+            timeout=60
         )
 
         # Handle errors
@@ -1000,6 +1007,9 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
             "file_name": file_name,
             "file_id": _file.name
         }
+
+    except frappe.PermissionError:
+        raise
 
     except Exception:
         frappe.log_error(
@@ -1036,21 +1046,18 @@ def generate_pdf_with_getpdf(
         frappe.flags.current_letterhead = letterhead
 
     # Generate HTML
+    previous_print_permission = frappe.flags.get("ignore_print_permissions")
+
     try:
         frappe.flags.ignore_print_permissions = True
 
-        html = frappe.get_print(
-            doctype,
-            name,
-            print_format=print_format,
-            doc=doc
-        )
+        pdf_data = frappe.get_print(doctype, name, print_format=print_format, doc=doc, as_pdf=True)
 
     finally:
-        frappe.flags.ignore_print_permissions = False
+        frappe.flags.ignore_print_permissions = previous_print_permission
 
     # Generate PDF (bytes)
-    pdf_data = get_pdf(html)
+    # PDF generated directly by Frappe
 
     # Save file
     file_name = f"{doctype}_{name}.pdf"

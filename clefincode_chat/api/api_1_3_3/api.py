@@ -6841,12 +6841,15 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
     
    
     create_folder_if_not_exists(DEFAULT_FOLDER,"Home/Attachments")
-    save_folder = folder or DEFAULT_FOLDER
     try:
         from packaging import version
         frappe_version = frappe.__version__
 
         doc = frappe.get_doc(doctype, name)
+
+        # CIC_PDF_AUTHORIZATION
+        doc.check_permission("read")
+        doc.check_permission("print")
 
         if version.parse(frappe_version) < version.parse("15.0.0"):
             frappe.local.lang = lang or "en"
@@ -6855,7 +6858,7 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
             frappe.flags.current_letterhead = letterhead
             created_letterhead_flag = True
 
-            original_ignore = frappe.flags.get('ignore_permissions', False)
+        previous_permission = frappe.flags.get("ignore_permissions")
         frappe.flags.ignore_permissions = True
         try:
             html = frappe.get_print(
@@ -6866,7 +6869,7 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
                 no_letterhead=0
             )
         finally:
-            frappe.flags.ignore_permissions = original_ignore  
+            frappe.flags.ignore_permissions = previous_permission
         site_url = frappe.utils.get_url()
 
         # Convert all src="/..." to src="https://your-site.com/..."
@@ -6886,7 +6889,7 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
             "--margin-bottom", "20mm",
             "--margin-left", "10mm",
             "--margin-right", "10mm",
-            "--enable-local-file-access",
+            "--disable-local-file-access",
             html_file.name,
             pdf_file.name
         ]
@@ -6896,7 +6899,8 @@ def pdf(doctype, name, key, format=None, lang=None, letterhead=None):
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True
+            text=True,
+            timeout=60
         )
 
         if result.returncode != 0:
@@ -7224,6 +7228,7 @@ def generate_pdf_with_getpdf(
 
     
     
+    previous_permission = frappe.flags.get("ignore_print_permissions")
     frappe.flags.ignore_print_permissions = True
     try:
         html = frappe.get_print(
@@ -7234,7 +7239,7 @@ def generate_pdf_with_getpdf(
             no_letterhead=0
         )
     finally:
-        frappe.flags.ignore_print_permissions = False
+        frappe.flags.ignore_print_permissions = previous_permission
        
 
     

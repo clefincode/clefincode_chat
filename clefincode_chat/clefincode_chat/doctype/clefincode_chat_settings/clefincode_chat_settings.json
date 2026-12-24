@@ -30,6 +30,9 @@
     "column_break_8",
     "chat_support_title",
     "welcome_message",
+    "support_ai_section",
+    "default_support_ai_bot",
+    "default_support_ai_execution_user",
     "topic_grouping_section",
     "grouping_period",
     "voice_transcription_settings_section",
@@ -115,6 +118,28 @@
       "fieldtype": "Text",
       "label": "Welcome Message",
       "mandatory_depends_on": "eval: doc.enable_portal_support == 1"
+    },
+    {
+      "fieldname": "support_ai_section",
+      "fieldtype": "Section Break",
+      "label": "Automated Support Responder",
+      "depends_on": "eval: doc.enable_portal_support == 1"
+    },
+    {
+      "fieldname": "default_support_ai_bot",
+      "fieldtype": "Link",
+      "label": "Default Support AI Bot",
+      "options": "ClefinCode Chat Profile",
+      "depends_on": "eval: doc.enable_portal_support == 1",
+      "description": "Default AI bot for new guest support channels. The selected Chat Profile must have Is AI Bot enabled and be connected to an enabled Flow Agent or a valid AI Response Agent Profile."
+    },
+    {
+      "fieldname": "default_support_ai_execution_user",
+      "fieldtype": "Link",
+      "label": "Default Support Flow Execution User",
+      "options": "User",
+      "depends_on": "eval: doc.enable_portal_support == 1 && doc.default_support_ai_bot",
+      "description": "Required when the Default Support AI Bot uses a Flow Agent. Select an enabled System User with the Flow User role and permission to read the selected Flow Agent and its Flow Model. Guest and Administrator are not allowed."
     },
     {
       "fieldname": "topic_grouping_section",

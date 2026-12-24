@@ -14,6 +14,8 @@ class Mention {
 		this.suspendMouseEnter = false;
 
 		this.quill = quill;
+		// Keep the menu state available to the chat composer from initialization.
+		this.quill.is_open = 0;
 
 		this.options = {
 			source: null,
@@ -62,7 +64,13 @@ class Mention {
 			},
 			this.selectHandler.bind(this)
 		);
-		quill.keyboard.bindings[Keys.TAB].unshift(quill.keyboard.bindings[Keys.TAB].pop());
+		// Quill versions differ in how keyboard bindings are indexed (key name vs key code).
+		// addBinding() already registers the handler; only reorder it when the expected
+		// binding list exists. Never let a missing internal list prevent editor startup.
+		const tabBindings = quill.keyboard.bindings && quill.keyboard.bindings[Keys.TAB];
+		if (Array.isArray(tabBindings) && tabBindings.length > 1) {
+			tabBindings.unshift(tabBindings.pop());
+		}
 
 		quill.keyboard.addBinding(
 			{
@@ -71,7 +79,10 @@ class Mention {
 
 			this.selectHandler.bind(this)
 		);
-		quill.keyboard.bindings[Keys.ENTER].unshift(quill.keyboard.bindings[Keys.ENTER].pop());
+		const enterBindings = quill.keyboard.bindings && quill.keyboard.bindings[Keys.ENTER];
+		if (Array.isArray(enterBindings) && enterBindings.length > 1) {
+			enterBindings.unshift(enterBindings.pop());
+		}
 
 		quill.keyboard.addBinding(
 			{

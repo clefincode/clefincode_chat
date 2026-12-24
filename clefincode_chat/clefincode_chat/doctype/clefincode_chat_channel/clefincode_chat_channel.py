@@ -69,7 +69,72 @@ class ClefinCodeChatChannel(Document):
 
     def validate(self):
         self._validate_transcription_agent()
+        self._set_default_support_ai_bot()
+        self._validate_support_ai_bot()
         self._build_channel_info()
+
+    def _is_valid_support_ai_bot(self, bot_profile):
+        """Return whether a profile is a usable Flow or provider-backed bot.
+
+        Guest message delivery saves the channel document. An invalid or stale
+        optional AI configuration must never prevent the guest from sending a
+        normal support message.
+        """
+        if not bot_profile or not frappe.db.exists(PROFILE, bot_profile):
+            return False
+
+        bot = frappe.db.get_value(
+            PROFILE, bot_profile,
+            ["is_ai_bot", "ai_agent_profile", "flow_agent"], as_dict=True,
+        )
+        if not bot or not int(bot.is_ai_bot or 0):
+            return False
+
+        flow_agent = (bot.flow_agent or "").strip()
+        if flow_agent:
+            return bool(
+                frappe.db.exists("Flow Agent", flow_agent)
+                and int(frappe.db.get_value("Flow Agent", flow_agent, "enabled") or 0)
+            )
+
+        if not bot.ai_agent_profile:
+            return False
+        if not frappe.db.exists("ClefinCode AI Agent Profile", bot.ai_agent_profile):
+            return False
+
+        purpose = frappe.db.get_value(
+            "ClefinCode AI Agent Profile", bot.ai_agent_profile, "agent_purpose"
+        )
+        return purpose in (None, "", "AI Response")
+
+    def _set_default_support_ai_bot(self):
+        if self.type != "Guest" or self.get("support_ai_bot"):
+            return
+
+        default_bot = frappe.db.get_single_value(
+            "ClefinCode Chat Settings", "default_support_ai_bot"
+        )
+        # Only apply a valid default. A misconfigured optional AI bot must not
+        # break guest-channel creation or message delivery.
+        if self._is_valid_support_ai_bot(default_bot):
+            self.support_ai_bot = default_bot
+            # New Guest channels inherit the configured default and start with
+            # the assistant enabled. Existing explicit per-channel choices are
+            # left untouched because this method returns when a bot is set.
+            if self.get("support_ai_enabled") is None:
+                self.support_ai_enabled = 1
+
+    def _validate_support_ai_bot(self):
+        if self.type != "Guest" or not self.get("support_ai_bot"):
+            return
+
+        # Do not throw from channel.validate(): this method also runs during
+        # ordinary guest message delivery. Strict validation is performed by
+        # save_support_ai_settings() before a support user enables the feature.
+        # Clear stale/invalid assignments so they cannot trigger AI generation.
+        if not self._is_valid_support_ai_bot(self.support_ai_bot):
+            self.support_ai_bot = None
+            self.support_ai_enabled = 0
 
     def _validate_transcription_agent(self):
         if not self.get("transcription_agent"):
