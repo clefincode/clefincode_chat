@@ -80,9 +80,37 @@ def _validate_flow_execution_user(user, flow_agent_name):
 
 
 def _flow_execution_user(channel, bot):
-    """Resolve the delegated staff identity saved when support selected the bot."""
-    user = channel.get("support_ai_execution_user") or getattr(bot, "owner", None)
-    return _validate_flow_execution_user(user, (bot.get("flow_agent") or "").strip())
+    """Resolve the configured support identity for a Flow-backed support bot.
+
+    When the channel uses the global Default Support AI Bot, the matching
+    Default Support Flow Execution User in ClefinCode Chat Settings is
+    authoritative. This intentionally takes precedence over the channel's
+    cached execution user and the Chat Profile owner, which may be Guest or
+    Administrator.
+
+    For a bot selected specifically on a channel (not the global default),
+    preserve the existing per-channel execution-user behavior.
+    """
+    bot_profile = bot.get("name") or getattr(bot, "name", None)
+    flow_agent_name = (bot.get("flow_agent") or "").strip()
+    default_bot = frappe.db.get_single_value(SETTINGS, "default_support_ai_bot")
+
+    if bot_profile and bot_profile == default_bot:
+        user = (
+            frappe.db.get_single_value(
+                SETTINGS, "default_support_ai_execution_user"
+            ) or ""
+        ).strip()
+        if not user:
+            frappe.throw(
+                "Set Default Support Flow Execution User in ClefinCode Chat Settings "
+                "for the configured Default Support AI Bot.",
+                exc=frappe.PermissionError,
+            )
+    else:
+        user = channel.get("support_ai_execution_user") or bot.get("owner")
+
+    return _validate_flow_execution_user(user, flow_agent_name)
 
 
 def _eligible_support_ai_bots():
@@ -119,12 +147,31 @@ def search_support_ai_bots(doctype=None, txt=None, searchfield=None, start=0, pa
 
 
 def _resolve_channel_bot(doc, persist=True):
-    """Use the per-channel bot, falling back to the global Guest Support default."""
-    bot_profile = doc.get("support_ai_bot")
-    if not bot_profile:
-        bot_profile = frappe.db.get_single_value(SETTINGS, "default_support_ai_bot")
-        if bot_profile and persist:
+    """Resolve the channel bot and persist the global default execution user.
+
+    Existing Guest channels are also repaired lazily: when they use the global
+    default bot, the configured Default Support Flow Execution User is copied
+    into the channel's hidden execution-user field if that field is available.
+    Runtime execution still reads the Settings value as the source of truth.
+    """
+    default_bot = frappe.db.get_single_value(SETTINGS, "default_support_ai_bot")
+    bot_profile = doc.get("support_ai_bot") or default_bot
+
+    if bot_profile and persist:
+        if not doc.get("support_ai_bot"):
             doc.db_set("support_ai_bot", bot_profile, update_modified=False)
+
+        if bot_profile == default_bot and frappe.db.has_column(CHANNEL, "support_ai_execution_user"):
+            default_execution_user = frappe.db.get_single_value(
+                SETTINGS, "default_support_ai_execution_user"
+            )
+            if default_execution_user and doc.get("support_ai_execution_user") != default_execution_user:
+                doc.db_set(
+                    "support_ai_execution_user",
+                    default_execution_user,
+                    update_modified=False,
+                )
+
     return bot_profile
 
 
@@ -199,7 +246,17 @@ def save_support_ai_settings(channel, enabled, bot_profile=None):
                 "Select an enabled AI Bot profile with either a valid Flow Agent or an AI Response Agent Profile."
             )
         if bot.flow_agent:
-            execution_user = _validate_flow_execution_user(frappe.session.user, bot.flow_agent)
+            default_bot = frappe.db.get_single_value(SETTINGS, "default_support_ai_bot")
+            if bot_profile == default_bot:
+                # The global default bot must use the execution identity
+                # explicitly configured in ClefinCode Chat Settings.
+                execution_user = _flow_execution_user(doc, bot)
+            else:
+                # Channel-specific bot selections continue to run as the
+                # support staff member who saved the channel configuration.
+                execution_user = _validate_flow_execution_user(
+                    frappe.session.user, bot.flow_agent
+                )
     doc.db_set("support_ai_enabled", enabled, update_modified=True)
     doc.db_set("support_ai_bot", bot_profile or None, update_modified=True)
     if frappe.db.has_column(CHANNEL, "support_ai_execution_user"):
@@ -294,8 +351,15 @@ def generate_support_ai_draft(channel_name, message_name, execution_user=None):
         )
         flow_agent_name = (getattr(bot, "flow_agent", None) or "").strip()
         if flow_agent_name:
-            execution_user = (execution_user or channel.get("support_ai_execution_user") or getattr(bot, "owner", None) or "").strip()
-            _validate_flow_execution_user(execution_user, flow_agent_name)
+            configured_execution_user = _flow_execution_user(channel, bot)
+            queued_execution_user = (execution_user or "").strip()
+            if queued_execution_user and queued_execution_user != configured_execution_user:
+                frappe.throw(
+                    "The queued Flow support job does not match the currently configured "
+                    "support execution user. Send a new guest message to retry.",
+                    exc=frappe.PermissionError,
+                )
+            execution_user = configured_execution_user
             if frappe.session.user != execution_user:
                 frappe.throw(
                     "The queued Flow support job is not running as its configured support user. Re-save the AI Support settings.",

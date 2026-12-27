@@ -9424,9 +9424,16 @@ if (!is_deleted && type !== "info-message") {
         const email = mention.getAttribute("data-id");
         if (!uniqueEmails.has(email)) {
           uniqueEmails.add(email);
+          const profileId = mention.getAttribute("data-profile-id") || null;
+          const isChatProfile = mention.getAttribute("data-is-chat-profile") === "1";
           contributors.push({
             name: mention.getAttribute("data-name"),
-            email: email,
+            // For profile-only AI bots, email is intentionally null. The
+            // profile_id is the stable identity used by create_sub_channel.
+            email: isChatProfile ? (email || profileId) : email,
+            profile_id: profileId || (isChatProfile ? email : null),
+            is_chat_profile: isChatProfile,
+            has_user: mention.getAttribute("data-has-user") !== "0",
           });
         }
       } else
@@ -9440,12 +9447,16 @@ if (!is_deleted && type !== "info-message") {
 
   async check_mentioned_user(mentioned_users) {
     const updatedMentionedUsers = mentioned_users.filter((mentioned) => {
+      const identity = mentioned.profile_id || mentioned.email;
       return !(
-        this.chat_members.some((member) => member.email === mentioned.email) ||
-        (this.contributors &&
-          this.contributors.some(
-            (contributor) => contributor.email === mentioned.email
-          ))
+        this.chat_members.some((member) =>
+          member.email === mentioned.email ||
+          (identity && member.profile_id === identity)
+        ) ||
+        (this.contributors && this.contributors.some((contributor) =>
+          contributor.email === mentioned.email ||
+          (identity && contributor.profile_id === identity)
+        ))
       );
     });
     return updatedMentionedUsers;

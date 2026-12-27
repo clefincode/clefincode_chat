@@ -3760,16 +3760,23 @@ def update_sub_channel_for_last_message(
         "message_template_type": mention_message_doc.message_template_type,
         "utc_message_date" : mention_message_doc.send_date
     }   
-    members = [email.strip() for email in mentioned_users_emails.split(',')]
-    channel_doc = frappe.get_doc('ClefinCode Chat Channel',  chat_room)
+    members = [email.strip() for email in (mentioned_users_emails or "").split(',') if email.strip()]
+    channel_doc = frappe.get_doc('ClefinCode Chat Channel', chat_room)
     for member in members:
+        # Profile-only AI bots are not Frappe Users. Their membership is
+        # stored by profile_id and they must not be sent User notifications.
+        if not frappe.db.exists("User", member):
+            continue
+        timezone_result = get_user_timezone(member)
+        timezone_name = (timezone_result.get("results") or [{}])[0].get("time_zone")
+        if not timezone_name:
+            continue
         results["room_type"] = "Contributor"
         results["room_name"] = "@" + channel_doc.get_channel_name_for_contributor()
-        results["send_date"] = convert_utc_to_user_timezone(mention_message_doc.send_date, get_user_timezone(member)["results"][0]["time_zone"])
-        results["time_zone"] = get_user_timezone(member)["results"][0]["time_zone"]
+        results["send_date"] = convert_utc_to_user_timezone(mention_message_doc.send_date, timezone_name)
+        results["time_zone"] = timezone_name
         results["target_user"] = member
-        # frappe.publish_realtime(event= "receive_message", message=results, user=member)
-        send_notification(member , results, "update_sub_channel_for_last_message") 
+        send_notification(member, results, "update_sub_channel_for_last_message")
           
 # ==========================================================================================
 def get_last_message_info(user_email, channel, remove_date=None):
@@ -7371,65 +7378,69 @@ def get_names_for_mentions(search_term, room=None):
 
         return sorted(filtered_mentions, key=lambda d: d.get("value", ""))
 # ==========================================================================================================
-def get_users_for_mentions(room = None):
-    excepted_users_list = []
-    excepted_users_list.append("Administrator")
-    excepted_users_list.append("Guest")
-    excepted_users_list.append(frappe.session.user)
-    
+def get_users_for_mentions(room=None):
+    """Return mentionable Frappe users plus AI Chat Profiles.
+
+    AI profiles are first-class mention targets even when they have no linked
+    Frappe User. Their profile ID is carried separately from the email field.
+    """
+    excepted_users_list = ["Administrator", "Guest", frappe.session.user]
     chat_members_and_contributors = []
 
     if room and get_user_type() == "website_user":
         chat_members = get_chat_members(room)["results"][0]["chat_members"]
         contributors = get_contributors(room)["results"][0]["contributors"]
-        
         for member in chat_members:
             chat_members_and_contributors.append(member["email"])
-        
         for contributor in contributors:
             chat_members_and_contributors.append(contributor["email"])
-        
-        return frappe.get_all(
-        "User",
-        fields=["name as id", "full_name as value" , "full_name as name"],
-        filters={
-            "name": ["in", chat_members_and_contributors],
-            "allowed_in_mentions": True,
-            # "user_type": "System User",
-            "enabled": True,
-        },
+        users = frappe.get_all(
+            "User", fields=["name as id", "full_name as value", "full_name as name"],
+            filters={"name": ["in", chat_members_and_contributors],
+                     "allowed_in_mentions": True, "enabled": True},
+        )
+    elif get_user_type() == "system_user" and is_limited_user(frappe.session.user):
+        system_users = frappe.get_all(
+            "User", fields=["name as id", "full_name as value", "full_name as name"],
+            filters={"name": ["not in", excepted_users_list],
+                     "allowed_in_mentions": True, "user_type": "System User", "enabled": True},
+        )
+        users = [u for u in system_users if u.id != frappe.session.user and not is_limited_user(u.id)]
+    else:
+        users = frappe.get_all(
+            "User", fields=["name as id", "full_name as value", "full_name as name"],
+            filters={"name": ["not in", excepted_users_list],
+                     "allowed_in_mentions": True, "enabled": True},
         )
 
-    if get_user_type() == "system_user" and is_limited_user(frappe.session.user):
-        filtered_system_users = []
-     
-        system_users = frappe.get_all(
-            "User",
-            fields=["name as id", "full_name as value" , "full_name as name"],
-            filters={
-                "name": ["not in", excepted_users_list],
-                "allowed_in_mentions": True,
-                "user_type": "System User",
-                "enabled": True,
-            },
-            )  
-        for user in system_users:
-            if user.id != frappe.session.user:
-                if not is_limited_user(user.id):
-                    filtered_system_users.append(user)
+    # Add AI Chat Profiles independently of User records. Keep the profile ID
+    # as the mention identity; never fabricate a Frappe User/email for a bot.
+    if flow_supported() and frappe.db.exists("DocType", "ClefinCode Chat Profile"):
+        profiles = frappe.get_all(
+            "ClefinCode Chat Profile",
+            filters={"is_ai_bot": 1},
+            fields=["name", "full_name", "flow_agent"],
+            order_by="full_name asc",
+        )
+        for profile in profiles:
+            if not profile.get("flow_agent"):
+                continue
+            if not frappe.db.exists("Flow Agent", profile.flow_agent):
+                continue
+            if not frappe.db.get_value("Flow Agent", profile.flow_agent, "enabled"):
+                continue
+            users.append({
+                "id": profile.name,
+                "name": profile.full_name or profile.name,
+                "value": profile.full_name or profile.name,
+                "profile_id": profile.name,
+                "is_chat_profile": 1,
+                "has_user": 0,
+                "email": None,
+            })
 
-        return filtered_system_users
-    
-    return frappe.get_all(
-        "User",
-        fields=["name as id", "full_name as value" , "full_name as name"],
-        filters={
-            "name": ["not in", excepted_users_list],
-            "allowed_in_mentions": True,
-            # "user_type": "System User",
-            "enabled": True,
-        },
-    )
+    return users
+
 # ==========================================================================================
 @frappe.whitelist()
 def set_typing(user, room, is_typing, last_active_sub_channel = None, mobile_app = None,text=None):

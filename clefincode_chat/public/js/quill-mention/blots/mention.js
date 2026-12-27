@@ -26,6 +26,9 @@ class MentionBlot extends Embed {
 			node.dataset.doctype = data.doctype;
 		}
 		node.dataset.link = data.link;
+		if (data.profile_id) node.dataset.profileId = data.profile_id;
+		if (data.is_chat_profile) node.dataset.isChatProfile = "1";
+		if (data.has_user === 0 || data.has_user === false) node.dataset.hasUser = "0";
 
 		node.style.cursor = "pointer";
 		$(node).on("click" , function(){

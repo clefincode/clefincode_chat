@@ -193,6 +193,9 @@ class Mention {
 			is_doctype: this.mentionList.childNodes[this.itemIndex].dataset.isDoctype,
 			doctype: this.mentionList.childNodes[this.itemIndex].dataset.doctype,
 			link: itemLink || null,
+			profile_id: this.mentionList.childNodes[this.itemIndex].dataset.profileId || null,
+			is_chat_profile: this.mentionList.childNodes[this.itemIndex].dataset.isChatProfile === "1",
+			has_user: this.mentionList.childNodes[this.itemIndex].dataset.hasUser !== "0",
 			denotationChar: this.mentionList.childNodes[this.itemIndex].dataset.denotationChar,
 			isGroup: this.mentionList.childNodes[this.itemIndex].dataset.isGroup,
 		};
@@ -250,6 +253,9 @@ class Mention {
 				li.dataset.isDoctype = data[i].is_doctype;
 				li.dataset.doctype = data[i].doctype;
 				li.dataset.isGroup = Boolean(data[i].is_group);
+				li.dataset.profileId = data[i].profile_id || "";
+				li.dataset.isChatProfile = data[i].is_chat_profile ? "1" : "0";
+				li.dataset.hasUser = data[i].has_user === 0 ? "0" : "1";
 				li.dataset.denotationChar = mentionChar;
 				if (data[i].link) {
 					li.dataset.link = data[i].link;
