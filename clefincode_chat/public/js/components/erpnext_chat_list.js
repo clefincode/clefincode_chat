@@ -364,6 +364,9 @@ export default class ChatList {
       last_message: element.last_message,
       send_date: element.send_date,
       contact: element.contact,
+      // Keep the identity of profile-only direct participants (AI bots without
+      // a linked Frappe User) for direct Flow membership initialization.
+      contact_profile_id: element.contact_profile_id || element.other_profile_id || null,
       last_message_number: element.last_message_number,
       user_unread_messages: element.user_unread_messages,
       is_removed: element.is_removed,

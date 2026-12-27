@@ -634,26 +634,50 @@ def calculate_unread_messages(user):
 ######################################## Rooms / Channels ###################################
 #############################################################################################
 @frappe.whitelist()
-def create_channel(channel_name , users, type , last_message , creator_email , creator , creation_date = None):  
-    # only for Direct chat 
-    creation_date = datetime.datetime.utcnow()
+def create_channel(channel_name, users, type, last_message, creator_email, creator, creation_date=None):
+    """Create a direct chat and register Flow-backed AI profiles as owned bots."""
+    creation_date = frappe.utils.now_datetime()
+    if isinstance(users, str):
+        users = json.loads(users or "[]")
+
     room_doc = frappe.get_doc({
-        'doctype': 'ClefinCode Chat Channel',
-        'channel_name' : channel_name,
-        'channel_creator' : creator_email,
-        'type': type,
-        'is_parent' : 1,
-        'creation_date' : creation_date,
-        'modified_date': creation_date,
+        "doctype": "ClefinCode Chat Channel",
+        "channel_name": channel_name,
+        "channel_creator": creator_email,
+        "type": type,
+        "is_parent": 1,
+        "creation_date": creation_date,
+        "modified_date": creation_date,
     })
     room_doc.insert(ignore_permissions=True)
-    for user in json.loads(users):
-        room_doc.append("members" , {"profile_id" : user.get("profile_id") or get_profile_id(user["email"]) ,"user" : user["email"] , "platform" : user["platform"], "platform_profile": user.get("platform_profile"), "platform_gateway": user.get("platform_gateway")})
-        share_doctype("ClefinCode Chat Channel", room_doc.name, user["email"])
+
+    for participant in users:
+        email = (participant.get("email") or "").strip() or None
+        profile_id = participant.get("profile_id") or (get_profile_id(email) if email else None)
+        flow_fields = _flow_bot_membership_fields(profile_id, creation_date) if profile_id else {}
+        is_flow_bot = bool(flow_fields)
+
+        membership = {
+            "profile_id": profile_id,
+            # Flow AI Chat Profiles are not Frappe User recipients, even if
+            # they have a legacy/synthetic contact address.
+            "user": None if is_flow_bot else email,
+            "platform": participant.get("platform") or "Chat",
+            "platform_profile": participant.get("platform_profile"),
+            "platform_gateway": participant.get("platform_gateway"),
+            "active": 1,
+            **flow_fields,
+        }
+        room_doc.append("members", membership)
+
+        # Never create a DocShare for a profile-only AI bot. Share only with
+        # actual email identities as in the legacy direct-chat behavior.
+        if email and not is_flow_bot:
+            share_doctype("ClefinCode Chat Channel", room_doc.name, email)
+
     room_doc.save(ignore_permissions=True)
     frappe.db.commit()
-    
-    return {"results" : [{"room" : room_doc.name}]}
+    return {"results": [{"room": room_doc.name}]}
 # ==========================================================================================
 @frappe.whitelist()
 def create_group(selected_contacts_list , user , creation_date = None):
@@ -939,6 +963,8 @@ def get_channels_list(user_email, limit=10, offset=0, query=None, type=None):
     # sanitize inputs
    
     user_email_esc = frappe.db.escape(user_email)
+    current_profile_id = get_profile_id(user_email) or ""
+    current_profile_id_esc = frappe.db.escape(current_profile_id)
     limit = int(limit)
     offset = int(offset)
 
@@ -959,7 +985,8 @@ def get_channels_list(user_email, limit=10, offset=0, query=None, type=None):
             NULL                           AS is_website_support_group,
             ChatChannel.chat_status        AS chat_status,
             ChatChannel.channel_info        AS channel_info,
-            NULL                           AS other_user_platform
+            NULL                           AS other_user_platform,
+            NULL                           AS contact_profile_id
         FROM `tabClefinCode Chat Channel` AS ChatChannel 
         INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser  
             ON ChatChannelUser.parent = ChatChannel.name
@@ -983,7 +1010,8 @@ def get_channels_list(user_email, limit=10, offset=0, query=None, type=None):
             is_website_support_group,
             ChatChannel.chat_status        AS chat_status,
             ChatChannel.channel_info        AS channel_info,
-            NULL                           AS other_user_platform
+            NULL                           AS other_user_platform,
+            NULL                           AS contact_profile_id
         FROM `tabClefinCode Chat Channel` AS ChatChannel 
         INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser  
             ON ChatChannelUser.parent = ChatChannel.name
@@ -1010,7 +1038,8 @@ def get_channels_list(user_email, limit=10, offset=0, query=None, type=None):
         is_website_support_group,
         ChatChannel.chat_status        AS chat_status,
         ChatChannel.channel_info       AS channel_info,
-        NULL                           AS other_user_platform
+        NULL                           AS other_user_platform,
+        NULL                           AS contact_profile_id
         FROM `tabClefinCode Chat Channel` AS ChatChannel 
         INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser  
             ON ChatChannelUser.parent = ChatChannel.name
@@ -1021,7 +1050,7 @@ def get_channels_list(user_email, limit=10, offset=0, query=None, type=None):
 
         UNION ALL
 
-        SELECT
+        SELECT DISTINCT
             ChatChannel.name               AS room,
             NULL                           AS parent_channel,
             ChatChannelUser2.user          AS contact,
@@ -1036,16 +1065,33 @@ def get_channels_list(user_email, limit=10, offset=0, query=None, type=None):
             NULL                           AS is_website_support_group,
             ChatChannel.chat_status        AS chat_status,
             ChatChannel.channel_info        AS channel_info,
-            ChatChannelUser2.platform      AS other_user_platform
+            ChatChannelUser2.platform      AS other_user_platform,
+            COALESCE(AIChatProfile.name, NULLIF(ChatChannelUser2.profile_id, '')) AS contact_profile_id
         FROM `tabClefinCode Chat Channel` AS ChatChannel
         INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser
             ON ChatChannelUser.parent = ChatChannel.name
-            AND ChatChannelUser.user = {user_email_esc}
+            AND (
+                ChatChannelUser.user = {user_email_esc}
+                OR (
+                    IFNULL(ChatChannelUser.user, '') = ''
+                    AND ChatChannelUser.profile_id = {current_profile_id_esc}
+                )
+            )
         INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser2
             ON ChatChannelUser2.parent = ChatChannel.name
-            AND ChatChannelUser2.user <> {user_email_esc}
-            AND type = 'Direct'
-            AND is_parent = 1
+            AND ChatChannelUser2.name <> ChatChannelUser.name
+        LEFT JOIN `tabContact` AS AIChatContact
+            ON AIChatContact.user = ChatChannelUser2.user
+        LEFT JOIN `tabClefinCode Chat Profile` AS AIChatProfile
+            ON AIChatProfile.contact = AIChatContact.name
+            AND AIChatProfile.is_ai_bot = 1
+        WHERE ChatChannel.type = 'Direct'
+          AND ChatChannel.is_parent = 1
+          AND (
+              (ChatChannelUser2.user IS NOT NULL AND ChatChannelUser2.user <> {user_email_esc})
+              OR IFNULL(ChatChannelUser2.profile_id, '') <> ''
+              OR AIChatProfile.name IS NOT NULL
+          )
 
         UNION ALL
 
@@ -1063,7 +1109,8 @@ def get_channels_list(user_email, limit=10, offset=0, query=None, type=None):
             is_website_support_group,
             ChatChannel.chat_status        AS chat_status,
             ChatChannel.channel_info        AS channel_info,
-            NULL                           AS other_user_platform
+            NULL                           AS other_user_platform,
+            NULL                           AS contact_profile_id
         FROM `tabClefinCode Chat Channel` AS ChatChannel
         INNER JOIN `tabClefinCode Chat Channel Contributor` AS ChatChannelContributor
             ON ChatChannelContributor.parent = ChatChannel.name
@@ -1113,7 +1160,24 @@ def get_channels_list(user_email, limit=10, offset=0, query=None, type=None):
             if not room.get('channel_name'):
                 last_message_info = None
                 if room['type'] == "Direct":
-                    room['room_name'] = get_contact_full_name(room['contact'])
+                    # Profile-only AI participants intentionally have no Frappe
+                    # User/email. Resolve their recent-chat title by Chat Profile.
+                    contact_profile_id = room.get("contact_profile_id")
+                    if contact_profile_id:
+                        contact_profile = frappe.db.get_value(
+                            "ClefinCode Chat Profile",
+                            contact_profile_id,
+                            ["full_name", "is_deleted"],
+                            as_dict=True,
+                        )
+                        room["room_name"] = (
+                            (contact_profile.full_name if contact_profile else None)
+                            or contact_profile_id
+                        )
+                        if contact_profile:
+                            room["other_profile_is_deleted"] = cint(contact_profile.is_deleted)
+                    else:
+                        room['room_name'] = get_contact_full_name(room['contact'])
                     last_message_info = get_last_message_info(user_email, room['room'])
                 elif room['type'] == "Contributor":
                     room['room_name'] = "@" + frappe.get_doc("ClefinCode Chat Channel", room['parent_channel']).get_channel_name_for_contributor()
@@ -1877,6 +1941,144 @@ def _assert_chat_scope_membership_for_flow(channel_doc, sub_channel=None):
         frappe.throw("You are no longer an active member of this Chat channel.", exc=frappe.PermissionError)
 
     return current_user
+
+
+@frappe.whitelist()
+def ensure_direct_flow_bot_membership(channel, profile_id):
+    """Register/backfill the Flow ownership row for a user's direct AI chat.
+
+    This is intentionally restricted to a Direct room containing the current
+    user and one Flow-backed AI Chat Profile. It never takes ownership away
+    from a different user.
+    """
+    if not flow_supported():
+        return {"is_flow_bot": False, "disabled": True}
+
+    channel_doc = frappe.get_doc("ClefinCode Chat Channel", channel)
+    if channel_doc.type != "Direct" or not cint(channel_doc.is_parent):
+        frappe.throw("Flow profile registration is only available in a direct chat.")
+
+    current_user = _assert_chat_scope_membership_for_flow(channel_doc, None)
+    profile_id = (profile_id or "").strip()
+    profile = frappe.db.get_value(
+        "ClefinCode Chat Profile", profile_id,
+        ["name", "is_ai_bot", "flow_agent", "contact"], as_dict=True,
+    ) if profile_id else None
+    if not profile or not cint(profile.is_ai_bot) or not profile.flow_agent:
+        return {"is_flow_bot": False}
+
+    flow_agent = (profile.flow_agent or "").strip()
+    if not frappe.db.exists("Flow Agent", flow_agent):
+        frappe.throw(f"Flow Agent '{flow_agent}' does not exist.")
+    if not cint(frappe.db.get_value("Flow Agent", flow_agent, "enabled")):
+        frappe.throw(f"Flow Agent '{flow_agent}' is disabled.")
+    frappe.has_permission("Flow Agent", "read", flow_agent, throw=True)
+
+    channel_members = [
+        row for row in (channel_doc.members or [])
+        if getattr(row, "platform", None) == "Chat"
+        and not cint(getattr(row, "is_removed", 0))
+    ]
+    linked_user = frappe.db.get_value("Contact", profile.contact, "user") if profile.contact else None
+    current_profile_id = get_profile_id(current_user)
+
+    # Prefer the explicit profile_id. Older direct chats created before profile
+    # identity was persisted may only have the AI profile's linked Contact.user.
+    membership = next((row for row in channel_members
+                       if getattr(row, "profile_id", None) == profile_id), None)
+    if not membership and linked_user and linked_user != current_user:
+        linked_rows = [
+            row for row in channel_members
+            if getattr(row, "user", None) == linked_user
+            and getattr(row, "profile_id", None) != current_profile_id
+        ]
+        if len(linked_rows) == 1:
+            membership = linked_rows[0]
+
+    # A direct room must contain the current user and this AI profile only.
+    # Exclude the resolved AI child row even if its legacy row only stored the
+    # linked Frappe User and had no profile_id.
+    target_member_names = {getattr(membership, "name", None)} if membership else set()
+    human_members = [
+        row for row in channel_members
+        if getattr(row, "name", None) not in target_member_names
+        and getattr(row, "profile_id", None) != profile_id
+        and getattr(row, "user", None)
+        and getattr(row, "user", None) != "Guest"
+    ]
+    human_user_ids = {getattr(row, "user", None) for row in human_members}
+    if current_user not in human_user_ids:
+        frappe.throw("The current user is not a member of this direct chat.", exc=frappe.PermissionError)
+    if human_user_ids - {current_user}:
+        frappe.throw("Flow AI ownership cannot be assigned to a multi-user direct room.", exc=frappe.PermissionError)
+
+    # Preserve an existing owner. Direct-chat Flow ownership must not be
+    # silently transferred by another user opening the same room.
+    existing_owner = (getattr(membership, "flow_added_by", None) or "").strip() if membership else ""
+    if existing_owner and existing_owner != current_user:
+        return {"is_flow_bot": True, "eligible": False, "reason": "owned_by_another_user"}
+
+    first_message_time = frappe.db.get_value(
+        "ClefinCode Chat Message",
+        {"chat_channel": channel, "is_deleted": 0},
+        "creation",
+        order_by="creation asc",
+    )
+    # The bot is a peer in this one-to-one room, so existing chat history is
+    # part of this private conversation. Use the room creation time when
+    # backfilling legacy rows, allowing the latest existing human message to
+    # become eligible immediately after the Flow profile is opened.
+    existing_joined_at = getattr(membership, "flow_joined_at", None) if membership else None
+    membership_created = getattr(membership, "creation", None) if membership else None
+    joined_at = existing_joined_at or channel_doc.creation_date or membership_created
+    if not joined_at and first_message_time:
+        # Make the earliest legacy message eligible without moving the cutoff
+        # past the first message due to equal timestamps.
+        joined_at = frappe.utils.get_datetime(first_message_time) - datetime.timedelta(microseconds=1)
+    joined_at = joined_at or frappe.utils.now_datetime()
+    # If a prior backfill stamped the Flow join time after messages that were
+    # already in this private AI direct chat, use the actual membership row's
+    # creation time when it proves the AI profile was already a participant.
+    latest_message_time = frappe.db.get_value(
+        "ClefinCode Chat Message",
+        {"chat_channel": channel, "is_deleted": 0, "message_type": ["!=", "information"]},
+        "creation", order_by="creation desc",
+    )
+    if (membership and existing_owner in ("", current_user) and membership_created
+            and latest_message_time
+            and frappe.utils.get_datetime(existing_joined_at or joined_at) >= frappe.utils.get_datetime(latest_message_time)
+            and frappe.utils.get_datetime(membership_created) < frappe.utils.get_datetime(latest_message_time)):
+        joined_at = membership_created
+    flow_fields = _flow_bot_membership_fields(profile_id, joined_at)
+
+    if membership:
+        membership.profile_id = profile_id
+        if not existing_owner:
+            membership.flow_added_by = flow_fields["flow_added_by"]
+        if not getattr(membership, "flow_joined_at", None) or joined_at != existing_joined_at:
+            membership.flow_joined_at = flow_fields["flow_joined_at"]
+        membership.user = None
+        if getattr(membership, "active", None) is None:
+            membership.active = 1
+    else:
+        channel_doc.append("members", {
+            "profile_id": profile_id,
+            "user": None,
+            "platform": "Chat",
+            "active": 1,
+            **flow_fields,
+        })
+
+    channel_doc.save(ignore_permissions=True)
+    frappe.db.commit()
+    return {
+        "is_flow_bot": True,
+        "eligible": True,
+        "profile_id": profile_id,
+        "flow_agent": flow_agent,
+        "flow_added_by": current_user,
+        "flow_joined_at": str(joined_at),
+    }
 
 
 @frappe.whitelist()
@@ -7029,25 +7231,48 @@ def trigger_chat_channel_status(room, is_open):
     
 # ==========================================================================================
 @frappe.whitelist()
-def check_if_contact_has_chat(user_email , contact , platform):
-   
-    res = [{}]
-    results = frappe.db.sql(f"""
-    SELECT ChatChannel.name, ChatChannel.chat_status
-    FROM `tabClefinCode Chat Channel` AS ChatChannel 
-    INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser ON ChatChannelUser.parent = ChatChannel.name
-    WHERE ChatChannelUser.user IN ('{user_email}', '{contact}')
-    AND type = 'Direct'
-    AND is_parent = 1 
-    GROUP BY ChatChannel.name
-    HAVING COUNT(DISTINCT ChatChannelUser.user) = 2
-    """ , as_dict = True) 
-    if not results:
-        res[0]["user"] = get_profile_full_name(user_email)
-        results = res
+def check_if_contact_has_chat(user_email, contact, platform, profile_id=None):
+    """Find a direct room by profile identity when the peer has no User."""
+    if platform == "Chat" and profile_id:
+        results = frappe.db.sql("""
+            SELECT ChatChannel.name, ChatChannel.chat_status
+            FROM `tabClefinCode Chat Channel` AS ChatChannel
+            WHERE ChatChannel.type = 'Direct'
+              AND ChatChannel.is_parent = 1
+              AND EXISTS (
+                  SELECT 1 FROM `tabClefinCode Chat Channel User` AS CurrentMember
+                  WHERE CurrentMember.parent = ChatChannel.name
+                    AND CurrentMember.user = %s
+                    AND CurrentMember.platform = 'Chat'
+              )
+              AND EXISTS (
+                  SELECT 1 FROM `tabClefinCode Chat Channel User` AS PeerMember
+                  WHERE PeerMember.parent = ChatChannel.name
+                    AND PeerMember.profile_id = %s
+                    AND PeerMember.platform = 'Chat'
+              )
+            ORDER BY ChatChannel.modified DESC
+            LIMIT 1
+        """, (user_email, profile_id), as_dict=True)
     else:
-        results[0].user = get_profile_full_name(user_email)
-    return {"results" : results[0]}
+        results = frappe.db.sql("""
+            SELECT ChatChannel.name, ChatChannel.chat_status
+            FROM `tabClefinCode Chat Channel` AS ChatChannel
+            INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser
+                ON ChatChannelUser.parent = ChatChannel.name
+            WHERE ChatChannelUser.user IN (%s, %s)
+              AND ChatChannel.type = 'Direct'
+              AND ChatChannel.is_parent = 1
+            GROUP BY ChatChannel.name
+            HAVING COUNT(DISTINCT ChatChannelUser.user) = 2
+            ORDER BY ChatChannel.modified DESC
+            LIMIT 1
+        """, (user_email, contact), as_dict=True)
+
+    result = results[0] if results else {"user": get_profile_full_name(user_email)}
+    if results:
+        result["user"] = get_profile_full_name(user_email)
+    return {"results": result}
 # ==========================================================================================
 @frappe.whitelist()
 def check_if_contributor_active(channel , user_email):

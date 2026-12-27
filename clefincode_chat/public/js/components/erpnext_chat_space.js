@@ -632,15 +632,58 @@ getEffectiveSubChannel(chatRoom = null) {
   return subChannel && subChannel !== chatRoom ? subChannel : null;
 }
 
+async ensureDirectFlowBotMembership() {
+  if (this.profile?.room_type !== "Direct") return null;
+  const channel = this.getCurrentChatChannel();
+  const profileId = this.profile?.contact_profile_id || null;
+  if (!channel || !profileId) return null;
+  const membershipKey = `${channel}:${profileId}`;
+  if (this._directFlowMembershipKey === membershipKey && this._directFlowMembershipResult) {
+    return this._directFlowMembershipResult;
+  }
+  if (this._directFlowMembershipPromise) return this._directFlowMembershipPromise;
+
+  // frappe.call() returns a Frappe/jQuery-compatible thenable. In this
+  // supported Frappe version its chained promise does not implement the
+  // native Promise finally method, so clear the in-flight reference in
+  // a final .then() instead.
+  const membershipRequest = frappe.call({
+    method: "clefincode_chat.api.api_1_4_1.api.ensure_direct_flow_bot_membership",
+    args: { channel, profile_id: profileId },
+    quiet: true
+  }).then(result => {
+    const message = result.message || null;
+    if (message) {
+      this._directFlowMembershipKey = membershipKey;
+      this._directFlowMembershipResult = message;
+    }
+    return message;
+  }).catch(error => {
+    // Ordinary direct chats and non-Flow profiles should continue to work.
+    console.warn("Unable to ensure direct Flow bot membership", error);
+    return null;
+  });
+
+  this._directFlowMembershipPromise = membershipRequest.then(message => {
+    this._directFlowMembershipPromise = null;
+    return message;
+  });
+  return this._directFlowMembershipPromise;
+}
+
 async setupOpenFlowButton() {
   if (!frappe.boot?.clefincode_chat_flow_supported) return;
   if (this.profile?.user === "Guest") return;
   this.$chat_space.find(".chat-header .cc-open-flow-btn").remove();
+  const $header = this.$chat_space.find(".chat-header");
   const $section = this.chat_info?.$chat_info?.find(".cc-flow-info-section");
-  if (!$section?.length) return;
+  if (!$header.length && !$section?.length) return;
+  if (this.profile?.room_type === "Direct") {
+    await this.ensureDirectFlowBotMembership();
+  }
+  if ($section?.length) $section.empty().hide();
   const requestId = (this._flowInfoRequestId || 0) + 1;
   this._flowInfoRequestId = requestId;
-  $section.empty().hide();
   const channel = this.chat_topic_channel || this.getCurrentChatChannel();
   if (!channel) return;
 
@@ -656,10 +699,21 @@ async setupOpenFlowButton() {
       quiet: true
     });
     const bots = response.message?.bots || [];
-    if (this._flowInfoRequestId !== requestId || !$section.closest(".chat-info").length) return;
+    if (this._flowInfoRequestId !== requestId) return;
 
     this._chatFlowBots = bots;
     if (!bots.length) return;
+
+    if ($header.length && this.profile?.room_type === "Direct") {
+      const $headerOpen = $("<button>", { type: "button" })
+        .addClass("cc-open-flow-btn")
+        .attr("title", __("Open this AI profile's Flow conversation"))
+        .text(__("Open in Flow"));
+      $headerOpen.on("click", () => this.openChatFlowSessions(bots, { channel, subChannel, chatTopic }));
+      $header.append($headerOpen);
+    }
+
+    if (!$section?.length) return;
 
     if (chatTopic) {
       $("<div>").css({fontWeight: 600, textAlign: "start", marginBottom: "8px"})
@@ -1103,6 +1157,9 @@ refreshManualAIAction() {
       const channel = this.getCurrentChatChannel();
       const sub = this.getEffectiveSubChannel(channel);
       const topic = this.chat_topic_space || null;
+      if (this.profile?.room_type === "Direct" && this.profile?.contact_profile_id) {
+        await this.ensureDirectFlowBotMembership();
+      }
       const blocked = !channel || this.profile.user === "Guest" ||
         this.not_authorized_user || this.topic_read_only || this.isTimelineTopicWindow() ||
         Number(this.profile.is_removed || 0) ||
@@ -9543,6 +9600,7 @@ async fetchTemplateSuggestions(textValue) {
     });
     this.chat_members.push({
       email: this.profile.contact,
+      profile_id: this.profile.contact_profile_id || null,
       name: this.profile.room_name,
       platform: this.profile.platform,
       platform_profile: this.platform_profile,
@@ -9566,6 +9624,11 @@ async fetchTemplateSuggestions(textValue) {
     });
     this.profile.room = res.message.results[0].room;
     this.set_channel_realtime(this.profile.room);
+    if (this.profile?.room_type === "Direct" && this.profile?.contact_profile_id) {
+      await this.ensureDirectFlowBotMembership();
+      await this.setupOpenFlowButton();
+      this.refreshManualAIAction?.();
+    }
     this.$chat_space
       .closest(".chat-window")
       .attr("data-room", this.profile.room);

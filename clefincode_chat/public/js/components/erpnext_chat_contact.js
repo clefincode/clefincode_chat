@@ -819,7 +819,7 @@ handle_chat_contact_click() {
     return user_phone_list;
   }
 
-  open_chat_space(contact, platform, room = null, room_type = "Direct", new_member = null, room_status) {
+  open_chat_space(contact, platform, room = null, room_type = "Direct", new_member = null, room_status, contact_profile_id = this.profile.profile_id) {
     this.chat_status = room_status;
     if (room) {
       if (check_if_chat_window_open(room, "room")) {
@@ -842,6 +842,7 @@ handle_chat_contact_click() {
         room_name: this.profile.contact_name,
         room_type: room_type,
         contact: contact,
+        contact_profile_id: contact_profile_id || null,
         is_first_message: 0,
         platform: platform,
         new_member: new_member
@@ -874,6 +875,7 @@ handle_chat_contact_click() {
         room_name: this.profile.contact_name,
         room_type: room_type,
         contact: contact,
+        contact_profile_id: contact_profile_id || null,
         is_first_message: 1,
         platform: platform,
       };
@@ -885,13 +887,14 @@ handle_chat_contact_click() {
   }
   
   async check_if_contact_has_chat(user_email, contact, platform) {
-    const room = await check_if_contact_has_chat(user_email, contact, platform);
-    const room_type = "Direct"
-    const new_member = null
+    const contact_profile_id = this.profile.profile_id || null;
+    const room = await check_if_contact_has_chat(user_email, contact, platform, contact_profile_id);
+    const room_type = "Direct";
+    const new_member = null;
     if (room.results.name) {
-      this.open_chat_space(contact, platform, room.results.name, room_type, new_member, room.results.chat_status);
+      this.open_chat_space(contact, platform, room.results.name, room_type, new_member, room.results.chat_status, contact_profile_id);
     } else {
-      this.open_chat_space(contact, platform);
+      this.open_chat_space(contact, platform, null, room_type, new_member, null, contact_profile_id);
     }
   }
 
@@ -928,7 +931,7 @@ get_icon(contact_type) {
 
 } // END Class
 
-export async function check_if_contact_has_chat(user_email, contact, platform) {
+export async function check_if_contact_has_chat(user_email, contact, platform, profile_id = null) {
   const res = await frappe.call({
     type: "GET",
     method: "clefincode_chat.api.api_1_4_1.api.check_if_contact_has_chat",
@@ -936,6 +939,7 @@ export async function check_if_contact_has_chat(user_email, contact, platform) {
       user_email: user_email,
       contact: contact,
       platform: platform,
+      profile_id: profile_id,
     },
   });
   return await res.message;
