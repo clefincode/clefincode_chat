@@ -8396,14 +8396,13 @@ async getFirstRealTopicMessageName(topicName) {
 
         $message_element.append($contentToAppend);
 
-        // Flow follow-up suggestions: clicking a suggestion sends it as the
-        // next user turn through the existing chat composer and API. Because
-        // the backend stores the Flow Session per chat scope, this continues
-        // the same Flow conversation.
+        // Flow follow-up suggestions: put the selected question in the
+        // Quill composer, then use the existing Send button handler so the
+        // normal press_enter lock and message-send flow are preserved.
         if (frappe.boot?.clefincode_chat_flow_supported) $message_element.on(
           "click.ccFlowSuggestion",
           'a.cc-flow-suggestion[href^="#cc-flow-suggestion:"]',
-          async (event) => {
+          (event) => {
             event.preventDefault();
             event.stopPropagation();
 
@@ -8418,21 +8417,21 @@ async getFirstRealTopicMessageName(topicName) {
               console.warn("Invalid Flow suggestion link", error);
               return;
             }
-            if (!question) return;
+            if (!question || this.press_enter === 1) return;
 
-            const $editor = this.$chat_space.find(".type-message .ql-editor");
-            if (!$editor.length) return;
-
-            // Prevent double submissions while the async send is in progress.
-            const $suggestion = $(event.currentTarget);
-            if ($suggestion.attr("aria-disabled") === "true") return;
-            $suggestion.attr("aria-disabled", "true");
-            $editor.text(question).trigger("input");
-            try {
-              await this.handle_send_message();
-            } finally {
-              $suggestion.attr("aria-disabled", "false");
+            const quill = this.type_message_input?.quill;
+            const $sendButton = this.$chat_actions?.find(".message-send-button");
+            if (!quill || !$sendButton?.length) {
+              console.warn("Flow suggestion could not be sent: chat editor or Send button is unavailable.");
+              return;
             }
+
+            // Quill keeps its internal document in sync and creates <p>...</p>.
+            quill.setText(question);
+            quill.setSelection(Math.max(0, quill.getLength() - 1), 0);
+
+            // Trigger the same click handler used by the normal Send button.
+            $sendButton.trigger("click");
           }
         );
 

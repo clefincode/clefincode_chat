@@ -407,10 +407,9 @@ def generate_support_ai_draft(channel_name, message_name, execution_user=None):
         frappe.db.commit()
         # The pending card is visible to support immediately. If no decision
         # arrives within four seconds, the delayed job sends the same reply.
-        frappe.enqueue_in(
-            timedelta(seconds=4),
+        frappe.enqueue(
             "clefincode_chat.api.api_1_4_1.support_ai.auto_approve_support_ai_reply",
-            queue="short",
+            queue="short", enqueue_after=4,
             reply_name=reply.name,
         )
     except Exception:
@@ -507,10 +506,10 @@ def set_support_ai_reply_pause(reply_name, paused):
             "auto_send_at": deadline,
         }, update_modified=True)
         frappe.db.commit()
-        frappe.enqueue_in(
-            timedelta(seconds=remaining),
+        frappe.enqueue(
             "clefincode_chat.api.api_1_4_1.support_ai.auto_approve_support_ai_reply",
-            queue="short", reply_name=reply_name,
+            queue="short", enqueue_after=remaining,
+            reply_name=reply_name,
         )
         return {"status": "Pending", "paused": False, "remaining_seconds": remaining}
     frappe.db.commit()
