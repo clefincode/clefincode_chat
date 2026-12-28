@@ -5,6 +5,7 @@ const CC_RESPONSES_ENDPOINT = "/v1/responses";
 const CC_AUDIO_ENDPOINT = "/v1/audio/transcriptions";
 const CC_GROQ_AUDIO_ENDPOINT = "/openai/v1/audio/transcriptions";
 const CC_DISCOVER_MODELS = "clefincode_chat.clefincode_chat.doctype.clefincode_ai_agent_profile.clefincode_ai_agent_profile.get_installed_local_audio_models";
+const CC_INSTALL_MODELS = "clefincode_chat.clefincode_chat.doctype.clefincode_ai_agent_profile.clefincode_ai_agent_profile.install_local_audio_models";
 
 function ccIsLocalAudio(frm) {
     return frm.doc.agent_purpose === "Audio Transcription" && frm.doc.provider === "Local";
@@ -51,6 +52,7 @@ async function ccDiscoverInstalledModels(frm, notify = false) {
     frm.__ccModelLookupSerial = serial;
     if (!ccIsLocalAudio(frm) || !directory) {
         control?.set_data?.([]);
+        ccConfigureWhisperInstallButton(frm, ccIsLocalAudio(frm));
         return;
     }
     frm.set_df_property("model", "read_only", true);
@@ -65,6 +67,7 @@ async function ccDiscoverInstalledModels(frm, notify = false) {
         const models = result.message?.models || [];
         frm.set_df_property("model", "read_only", models.length === 0);
         frm.fields_dict.model?.set_data?.(models.map(m => ({value: m.value, label: m.label})));
+        ccConfigureWhisperInstallButton(frm, models.length === 0);
         if (notify) {
             frappe.show_alert({
                 message: models.length
@@ -79,6 +82,7 @@ async function ccDiscoverInstalledModels(frm, notify = false) {
         frm.set_df_property("model", "read_only", true);
         frm.fields_dict.model?.set_data?.([]);
         frm.__ccInstalledModelValues = [];
+        ccConfigureWhisperInstallButton(frm, true);
         if (notify) {
             frappe.msgprint({
                 title: __("Cannot scan model directory"),
@@ -88,6 +92,44 @@ async function ccDiscoverInstalledModels(frm, notify = false) {
         }
         console.warn("[ClefinCode Chat] Local model discovery failed", error);
     }
+}
+
+async function ccInstallWhisperModels(frm) {
+    if (!ccIsLocalAudio(frm)) return;
+
+    const directory = (frm.doc.model_cache_dir || "models/whisper").trim();
+    const button = frm.__ccInstallWhisperButton;
+    if (button) button.prop("disabled", true);
+
+    try {
+        const result = await frappe.call({
+            method: CC_INSTALL_MODELS,
+            type: "POST",
+            args: {directory},
+        });
+        if (result.message?.queued) {
+            if (!frm.doc.model_cache_dir) {
+                await frm.set_value("model_cache_dir", "models/whisper");
+            }
+            frappe.msgprint({
+                title: __("Whisper Installation Started"),
+                message: __("The large-v3 and medium Whisper models are downloading in the background to {0}. When the job finishes, click Scan Installed Models.", [result.message.directory]),
+                indicator: "blue",
+            });
+        }
+    } catch (error) {
+        if (button) button.prop("disabled", false);
+        throw error;
+    }
+}
+
+function ccConfigureWhisperInstallButton(frm, show) {
+    frm.remove_custom_button(__("Install Whisper Models"));
+    frm.__ccInstallWhisperButton = null;
+    if (!show || !ccIsLocalAudio(frm)) return;
+
+    const button = frm.add_custom_button(__("Install Whisper Models"), () => ccInstallWhisperModels(frm));
+    frm.__ccInstallWhisperButton = button;
 }
 
 frappe.ui.form.on("ClefinCode AI Agent Profile", {

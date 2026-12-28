@@ -38,6 +38,44 @@ def get_installed_local_audio_models(directory=None):
     return {"models": models, "directory": str(resolve_model_directory(directory))}
 
 
+@frappe.whitelist(methods=["POST"])
+def install_local_audio_models(directory=None):
+    """Queue installation of the supported Faster-Whisper models.
+
+    The model IDs and destination are constrained to the profile's configured
+    model directory; no shell command or user-supplied executable is run.
+    """
+    if not frappe.has_permission("ClefinCode AI Agent Profile", ptype="write"):
+        frappe.throw("You do not have permission to configure AI agents.", frappe.PermissionError)
+
+    directory = str(directory or "models/whisper").strip()
+    target = resolve_model_directory(directory)
+    target.mkdir(parents=True, exist_ok=True)
+
+    frappe.enqueue(
+        "clefincode_chat.clefincode_chat.doctype.clefincode_ai_agent_profile.clefincode_ai_agent_profile.install_local_audio_models_job",
+        queue="long",
+        timeout=7200,
+        job_name="clefincode_chat_install_whisper_models",
+        directory=str(target),
+    )
+    return {"queued": True, "directory": str(target)}
+
+
+def install_local_audio_models_job(directory):
+    """Download the standard local transcription models in a background worker."""
+    from faster_whisper.utils import download_model
+
+    target = resolve_model_directory(directory)
+    target.mkdir(parents=True, exist_ok=True)
+    for model in ("large-v3", "medium"):
+        download_model(
+            model,
+            cache_dir=str(target),
+            local_files_only=False,
+        )
+
+
 class ClefinCodeAIAgentProfile(Document):
     def validate(self):
         purpose = agent_purpose(self)
