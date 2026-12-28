@@ -1831,7 +1831,6 @@ def _manual_ai_latest(channel, sub_channel=None, chat_topic=None):
         "sub_channel": sub_channel or ["is", "not set"],
         "is_deleted": 0,
         "message_type": ["!=", "information"],
-        "ai_reply_deferred": 0,
         "only_receive_by": ["is", "not set"],
     }
     if chat_topic:
@@ -1881,8 +1880,8 @@ def get_manual_ai_state(channel, sub_channel=None, chat_topic=None):
     if cint(getattr(msg, "is_voice_clip", 0)):
         transcription_status = (getattr(msg, "audio_status", None) or "Not Processed").strip()
         try:
-            from clefincode_chat.api.api_1_4_1.audio_features import transcript_from_content
-            transcript = transcript_from_content(getattr(msg, "content", ""))
+            from clefincode_chat.api.api_1_4_1.audio_features import transcript_from_message
+            transcript = (transcript_from_message(msg) or "").strip()
         except Exception:
             frappe.log_error(frappe.get_traceback(), "Manual Flow AI voice transcript check failed")
             return {
@@ -1892,7 +1891,10 @@ def get_manual_ai_state(channel, sub_channel=None, chat_topic=None):
                 "transcription_status": transcription_status,
             }
 
-        if transcription_status != "Completed" or not (transcript or "").strip():
+        # The persisted transcript is the source of truth. Some older/retried
+        # recordings retain a stale audio_status even though transcript text is
+        # already saved; do not hide the action in that case.
+        if not transcript:
             return {
                 "message_name": msg.name,
                 "bots": [],
@@ -2686,10 +2688,15 @@ def trigger_flow_ai_reply(chat_message_name, bot_profile_id):
     if (
         cint(getattr(msg, "is_deleted", 0))
         or msg.message_type == "information"
-        or cint(getattr(msg, "ai_reply_deferred", 0))
+        or (cint(getattr(msg, "ai_reply_deferred", 0)) and not cint(getattr(msg, "is_voice_clip", 0)))
         or _is_invitation_only_message(msg)
     ):
         frappe.throw("This message cannot trigger an AI response.")
+
+    if cint(getattr(msg, "is_voice_clip", 0)):
+        from clefincode_chat.api.api_1_4_1.audio_features import transcript_from_message
+        if not (transcript_from_message(msg) or "").strip():
+            frappe.throw("The voice message has not been transcribed yet. Please wait for transcription to finish.")
 
     channel_doc = frappe.get_doc("ClefinCode Chat Channel", msg.chat_channel)
     execution_user = _assert_flow_message_sender_and_membership(msg, channel_doc)
@@ -2909,7 +2916,7 @@ def process_ai_reply_for_message(
         return
     msg = frappe.get_doc("ClefinCode Chat Message", chat_message_name)
     if (cint(getattr(msg, "is_deleted", 0)) or msg.message_type == "information"
-            or cint(getattr(msg, "ai_reply_deferred", 0))
+            or (cint(getattr(msg, "ai_reply_deferred", 0)) and not cint(getattr(msg, "is_voice_clip", 0)))
             or _is_invitation_only_message(msg)):
         return
     channel = frappe.get_doc("ClefinCode Chat Channel", msg.chat_channel)
@@ -8978,10 +8985,12 @@ def _render_flow_suggestions_html(suggestions):
 
     links = []
     seen = set()
-    for item in suggestions[:3]:
+    # Flow can return up to four native replies. Keep all of them and
+    # preserve their wording; only trim outer whitespace for safe display.
+    for item in suggestions[:4]:
         if not isinstance(item, str):
             continue
-        question = " ".join(item.split()).strip()
+        question = item.strip()
         if not question or question in seen:
             continue
         seen.add(question)
@@ -9077,7 +9086,26 @@ def _build_flow_prompts(profile, history, msg, known_bot_profiles, channel_doc=N
             data = row.as_dict() if hasattr(row, "as_dict") else {}
         if data.get("is_deleted") or data.get("message_type") == "information":
             return ""
-        content = strip_html(data.get("content") or "").strip()
+        raw_content = data.get("content") or ""
+        # A voice note's audio player markup is not the user's question. Once
+        # transcription is saved, pass the recognized speech as ordinary text
+        # to Flow (while retaining the normal sender/context formatting).
+        if cint(data.get("is_voice_clip")):
+            try:
+                from clefincode_chat.api.api_1_4_1.audio_features import (
+                    transcript_from_content, strip_stored_transcript,
+                )
+                transcript = (transcript_from_content(raw_content) or "").strip()
+                if transcript:
+                    visible_text = strip_html(strip_stored_transcript(raw_content)).strip()
+                    content = "\n".join(part for part in (visible_text, transcript) if part).strip()
+                else:
+                    content = strip_html(raw_content).strip()
+            except Exception:
+                frappe.log_error(frappe.get_traceback(), "Flow voice transcript extraction failed")
+                content = strip_html(raw_content).strip()
+        else:
+            content = strip_html(raw_content).strip()
         if not content:
             return ""
         sender = data.get("sender")
@@ -9109,6 +9137,7 @@ def _build_flow_prompts(profile, history, msg, known_bot_profiles, channel_doc=N
             "sender": getattr(msg, "sender", None),
             "content": getattr(msg, "content", ""),
             "message_type": getattr(msg, "message_type", None),
+            "is_voice_clip": getattr(msg, "is_voice_clip", 0),
             "is_deleted": getattr(msg, "is_deleted", 0),
         },
     )

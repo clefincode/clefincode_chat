@@ -674,23 +674,29 @@ async ensureDirectFlowBotMembership() {
 async setupOpenFlowButton() {
   if (!frappe.boot?.clefincode_chat_flow_supported) return;
   if (this.profile?.user === "Guest") return;
+
+  // Direct chats need their Flow bot membership even before Channel Info is opened.
+  // The button itself is rendered only inside Channel Info for every chat type.
   this.$chat_space.find(".chat-header .cc-open-flow-btn").remove();
-  const $header = this.$chat_space.find(".chat-header");
-  const $section = this.chat_info?.$chat_info?.find(".cc-flow-info-section");
-  if (!$header.length && !$section?.length) return;
   if (this.profile?.room_type === "Direct") {
     await this.ensureDirectFlowBotMembership();
   }
-  if ($section?.length) $section.empty().hide();
+
+  const $section = this.chat_info?.$chat_info?.find(".cc-flow-info-section");
+  if (!$section?.length) return;
+
+  $section.empty().hide();
   const requestId = (this._flowInfoRequestId || 0) + 1;
   this._flowInfoRequestId = requestId;
+
   const channel = this.chat_topic_channel || this.getCurrentChatChannel();
   if (!channel) return;
 
-  const subChannel = this.profile.room_type === "Contributor"
+  const subChannel = this.profile?.room_type === "Contributor"
     ? (this.profile.room || this.last_active_sub_channel || null)
     : null;
   const chatTopic = this.getOutgoingTopicInfo()?.chat_topic || null;
+  const flowScope = { channel, subChannel, chatTopic };
 
   try {
     const response = await frappe.call({
@@ -698,51 +704,75 @@ async setupOpenFlowButton() {
       args: { channel, sub_channel: subChannel, chat_topic: chatTopic },
       quiet: true
     });
-    const bots = response.message?.bots || [];
+    const bots = Array.isArray(response.message?.bots) ? response.message.bots : [];
     if (this._flowInfoRequestId !== requestId) return;
 
     this._chatFlowBots = bots;
     if (!bots.length) return;
 
-    if ($header.length && this.profile?.room_type === "Direct") {
-      const $headerOpen = $("<button>", { type: "button" })
-        .addClass("cc-open-flow-btn")
-        .attr("title", __("Open this AI profile's Flow conversation"))
-        .text(__("Open in Flow"));
-      $headerOpen.on("click", () => this.openChatFlowSessions(bots, { channel, subChannel, chatTopic }));
-      $header.append($headerOpen);
-    }
+    const $heading = $("<div>").addClass("cc-flow-info-heading");
+    $("<div>").addClass("cc-flow-info-mark").attr("aria-hidden", "true")
+      .text("F").appendTo($heading);
 
-    if (!$section?.length) return;
+    const $headingCopy = $("<div>").addClass("cc-flow-info-heading-copy");
+    $("<div>").addClass("cc-flow-info-title")
+      .text(chatTopic ? __("Topic Flow workspace") : __("Flow workspace"))
+      .appendTo($headingCopy);
+    $("<div>").addClass("cc-flow-info-description")
+      .text(__("Open the assistant's Flow conversation or manage its approval settings."))
+      .appendTo($headingCopy);
+    $heading.append($headingCopy);
+    $section.append($heading);
 
-    if (chatTopic) {
-      $("<div>").css({fontWeight: 600, textAlign: "start", marginBottom: "8px"})
-        .text(`${__("Topic Flow Sessions")} · ${bots[0].topic_subject || chatTopic}`).appendTo($section);
-    }
+    const $botList = $("<div>").addClass("cc-flow-bot-list").appendTo($section);
+
     bots.forEach((bot) => {
-      const title = bot.session_title || bot.label || bot.flow_agent;
-      const $row = $("<div>").css({
-        display: "flex", alignItems: "center", justifyContent: "space-between",
-        gap: "8px", padding: "6px 0", textAlign: "start"
-      });
-      const $info = $("<div>").css({ flex: "1 1 0", minWidth: 0, overflowWrap: "anywhere" });
-      $("<div>").css({ fontWeight: 600, fontSize: "12px" })
-        .text(title).appendTo($info);
-      $("<div>").css({ fontSize: "11px", color: "var(--text-muted)" })
-        .text(bot.session_name ? __("Flow Session") : __("Not yet created"))
-        .appendTo($info);
+      const title = bot.label || bot.flow_agent || __("AI Assistant");
+      const agentLabel = bot.flow_agent
+        ? `${__("Flow Agent")}: ${bot.flow_agent}`
+        : __("Connected AI assistant");
+      const modelLabel = bot.flow_model
+        ? `${__("Model")}: ${bot.flow_model}`
+        : null;
+      const isRemoved = bot.active === false;
+      const statusLabel = isRemoved
+        ? __("Previously connected")
+        : bot.session_name
+          ? __("Session ready")
+          : __("New session");
 
-      // Approval mode is configured per bot conversation, not globally for
-      // every Flow Session owned by this user.
+      const $card = $("<div>").addClass("cc-flow-bot-card");
+      const $cardHeader = $("<div>").addClass("cc-flow-bot-header");
+      const $identity = $("<div>").addClass("cc-flow-bot-identity");
+      $("<div>").addClass("cc-flow-bot-name").text(title).appendTo($identity);
+      $("<div>").addClass("cc-flow-bot-agent").text(agentLabel).appendTo($identity);
+      if (modelLabel) {
+        $("<div>").addClass("cc-flow-bot-model").text(modelLabel).appendTo($identity);
+      }
+      const $status = $("<span>").addClass("cc-flow-bot-status")
+        .toggleClass("is-removed", isRemoved)
+        .toggleClass("is-ready", !isRemoved && Boolean(bot.session_name))
+        .text(statusLabel);
+      $cardHeader.append($identity, $status);
+      $card.append($cardHeader);
+
+      const $settings = $("<div>").addClass("cc-flow-bot-settings");
+      const $approvalLabel = $("<label>").addClass("cc-flow-approval-field");
+      $("<span>").text(__("Approval mode")).appendTo($approvalLabel);
+
       const $approval = $("<select>", { "aria-label": __("Flow approval mode") })
-        .addClass("form-control input-xs cc-flow-approval-mode")
-        .css({ width: "170px", maxWidth: "42%", flex: "0 0 auto", fontSize: "11px" });
+        .addClass("form-control cc-flow-approval-mode")
+        .prop("disabled", isRemoved);
       [
         ["Auto", __("Auto")],
         ["Ask for approval", __("Ask for approval")],
         ["Auto-approve", __("Auto-approve")]
       ].forEach(([value, label]) => $("<option>", { value }).text(label).appendTo($approval));
       $approval.val(bot.approval_mode || "Auto");
+      if (isRemoved) {
+        $approval.attr("title", __("Re-add this assistant to the conversation to change its approval mode."));
+      }
+
       $approval.on("change", async () => {
         const selectedMode = $approval.val();
         $approval.prop("disabled", true);
@@ -773,18 +803,30 @@ async setupOpenFlowButton() {
             indicator: "red"
           });
         } finally {
-          $approval.prop("disabled", false);
+          $approval.prop("disabled", isRemoved);
         }
       });
 
+      $approvalLabel.append($approval);
+      $settings.append($approvalLabel);
+      $card.append($settings);
+
       const $button = $("<button>", { type: "button" })
-        .addClass("cc-open-flow-btn")
-        .css({ margin: 0 })
-        .attr("title", __("Open this chat's Flow Session"))
+        .addClass("btn btn-primary cc-open-flow-btn")
+        .attr("title", __("Open this assistant's Flow conversation"))
         .text(__("Open in Flow"));
-      $button.on("click", () => this.openChatFlowSessions([bot], { channel, subChannel, chatTopic }));
-      $row.append($info, $approval, $button).appendTo($section);
+      $button.on("click", async () => {
+        $button.prop("disabled", true);
+        try {
+          await this.openChatFlowSessions([bot], flowScope);
+        } finally {
+          $button.prop("disabled", false);
+        }
+      });
+      $card.append($button);
+      $botList.append($card);
     });
+
     $section.show();
   } catch (error) {
     // The chat must remain usable if Flow is unavailable or not permitted.
@@ -873,8 +915,28 @@ ensureFlowChatStyles() {
   const style = document.createElement("style");
   style.id = "cc-flow-chat-enhancements";
   style.textContent = `
-    .cc-open-flow-btn { flex: 0 0 auto; margin: 0 8px; padding: 6px 11px; border: 1px solid var(--border-color, #d9dee5); border-radius: 8px; background: var(--control-bg, transparent); color: var(--text-color, inherit); font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; }
-    .cc-open-flow-btn:hover { border-color: var(--primary, #2490ef); color: var(--primary, #2490ef); }
+    .cc-flow-info-section { text-align: start !important; padding: 16px !important; border-top: 1px solid var(--border-color, rgba(127,127,127,.18)); }
+    .cc-flow-info-heading { display: flex; align-items: center; gap: 10px; margin-bottom: 13px; }
+    .cc-flow-info-mark { flex: 0 0 34px; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 10px; background: var(--primary, #2490ef); color: #fff; font-size: 15px; font-weight: 800; box-shadow: 0 3px 9px rgba(36,144,239,.18); }
+    .cc-flow-info-heading-copy { min-width: 0; }
+    .cc-flow-info-title { color: var(--text-color, inherit); font-size: 14px; font-weight: 700; line-height: 1.35; }
+    .cc-flow-info-description { margin-top: 3px; color: var(--text-muted, #6b7280); font-size: 11px; line-height: 1.45; }
+    .cc-flow-bot-list { display: flex; flex-direction: column; gap: 10px; }
+    .cc-flow-bot-card { min-width: 0; padding: 12px; border: 1px solid var(--border-color, #d9dee5); border-radius: 11px; background: var(--card-bg, var(--fg-color, #fff)); box-shadow: 0 2px 7px rgba(0,0,0,.035); }
+    .cc-flow-bot-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+    .cc-flow-bot-identity { min-width: 0; flex: 1 1 auto; }
+    .cc-flow-bot-name { color: var(--text-color, inherit); font-size: 13px; font-weight: 700; line-height: 1.4; overflow-wrap: anywhere; }
+    .cc-flow-bot-agent { margin-top: 3px; color: var(--text-muted, #6b7280); font-size: 10.5px; line-height: 1.4; overflow-wrap: anywhere; }
+    .cc-flow-bot-model { margin-top: 2px; color: var(--text-muted, #6b7280); font-size: 10.5px; line-height: 1.4; overflow-wrap: anywhere; }
+    .cc-flow-bot-status { flex: 0 0 auto; max-width: 46%; padding: 3px 7px; border: 1px solid var(--border-color, #d9dee5); border-radius: 20px; color: var(--text-muted, #6b7280); background: var(--subtle-fg, rgba(127,127,127,.07)); font-size: 10px; font-weight: 600; line-height: 1.3; text-align: center; }
+    .cc-flow-bot-status.is-ready { border-color: var(--green-300, #86efac); color: var(--green-700, #15803d); background: var(--green-100, rgba(34,197,94,.08)); }
+    .cc-flow-bot-status.is-removed { border-color: var(--orange-300, #fdba74); color: var(--orange-700, #b45309); background: var(--orange-100, rgba(245,158,11,.08)); }
+    .cc-flow-bot-settings { margin-top: 12px; }
+    .cc-flow-approval-field { display: flex; flex-direction: column; gap: 5px; margin: 0; color: var(--text-muted, #6b7280); font-size: 11px; font-weight: 600; }
+    .cc-flow-approval-mode { width: 100%; min-height: 34px; border-radius: 7px; color: var(--text-color, inherit); font-size: 12px; }
+    .cc-open-flow-btn { display: flex; align-items: center; justify-content: center; width: 100%; min-height: 36px; margin-top: 11px; padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+    .cc-open-flow-btn:disabled { opacity: .65; cursor: wait; }
+    @media (max-width: 480px) { .cc-flow-bot-header { flex-direction: column; } .cc-flow-bot-status { max-width: 100%; } }
     .cc-flow-markdown { max-width: 100%; overflow-wrap: anywhere; line-height: 1.55; }
     .cc-flow-markdown p { margin: 0 0 8px; }
     .cc-flow-markdown p:last-child { margin-bottom: 0; }
@@ -10678,6 +10740,11 @@ openMessageActionMenu({ $trigger, messageName, isMyMessage, isTextOnly }) {
         }
       } else if (res.realtime_type == "ai_status") {
         me.handleAIStatus(res);
+      } else if (res.realtime_type == "recording_transcript_completed") {
+        // A voice transcript is now persisted. Re-check the same message scope
+        // immediately instead of waiting for the next five-second poll.
+        me._manualAIKey = null;
+        me.refreshManualAIAction?.();
       } else if (res.realtime_type == "show_template") {
       
         

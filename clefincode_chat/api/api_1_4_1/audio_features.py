@@ -150,10 +150,17 @@ def _audio_duration(path):
     except (FileNotFoundError, subprocess.SubprocessError, ValueError) as exc:
         raise ValueError("ffprobe cannot read this recording; ensure FFmpeg is installed.") from exc
 def _get_transcription_profile(msg, *, required=True):
-    """Resolve a voice note's configured transcription agent.
+    """Resolve the channel's transcription profile, with a safe site default.
 
-    A contributor sub-channel can override its parent; otherwise it inherits
-    the parent-channel setting. Other channels must select an agent explicitly.
+    Resolution order:
+      1. Contributor sub-channel selection.
+      2. Parent channel selection.
+      3. Default Audio Transcription profile.
+      4. First available Audio Transcription profile.
+
+    When a fallback is selected, persist it on the parent channel (or the
+    message channel when there is no parent) so Channel Info shows the same
+    effective agent on subsequent recordings.
     """
     channel_names = [name for name in (
         getattr(msg, "sub_channel", None), getattr(msg, "chat_channel", None)
@@ -170,10 +177,31 @@ def _get_transcription_profile(msg, *, required=True):
                 f"Channel '{channel_name}' must use an Audio Transcription agent."
             )
         return profile
+
+    # No channel-level selection: use the administrator-designated default,
+    # falling back deterministically to the first available transcription
+    # profile. Do not select AI Response profiles for speech recognition.
+    candidates = frappe.get_all(
+        "ClefinCode AI Agent Profile",
+        filters={"agent_purpose": AUDIO_TRANSCRIPTION},
+        fields=["name", "is_default"],
+        order_by="is_default desc, name asc",
+        limit_page_length=0,
+    )
+    if candidates:
+        profile = frappe.get_doc("ClefinCode AI Agent Profile", candidates[0].name)
+        target_channel = getattr(msg, "chat_channel", None)
+        if target_channel and frappe.db.exists("ClefinCode Chat Channel", target_channel):
+            frappe.db.set_value(
+                "ClefinCode Chat Channel", target_channel,
+                "transcription_agent", profile.name, update_modified=False,
+            )
+        return profile
+
     if required:
         raise ValueError(
-            "No Audio Transcription Agent is selected on this channel. "
-            "Ask a chat administrator to configure one."
+            "No Audio Transcription Agent is configured and no Audio Transcription "
+            "profile is available. Create an Audio Transcription profile first."
         )
     return None
 
@@ -544,6 +572,18 @@ def transcript_from_content(content):
     for node in soup.find_all(attrs={TRANSCRIPT_ATTR: "1"}):
         return node.get_text(separator=" ", strip=True)
     return ""
+
+def transcript_from_message(msg):
+    """Return the saved voice transcript, including legacy transcript fields.
+
+    New recordings store transcript text in Message.content. Older recordings
+    may still have it in audio_transcript; supporting that field keeps the
+    transcript panel and manual AI action in sync during migration.
+    """
+    transcript = transcript_from_content(getattr(msg, "content", ""))
+    if transcript:
+        return transcript
+    return str(getattr(msg, "audio_transcript", "") or "").strip()
 def strip_stored_transcript(content):
     """Strip previously stored transcript markup while preserving the audio HTML."""
     return TRANSCRIPT_PATTERN.sub("", str(content or "")).strip()
@@ -668,7 +708,7 @@ def request_recording_transcription(message_name, force=0, language="auto"):
     language_override = _recording_language_override(language)
     if language_override and not force:
         frappe.throw("Select Re-transcribe to change the recording language.")
-    if transcript_from_content(msg.content) and not force:
+    if transcript_from_message(msg) and not force:
         return {"status": "Completed", "message_name": msg.name}
     if msg.audio_status in ("Queued", "Processing") and not force:
         return {"status": msg.audio_status, "message_name": msg.name}
@@ -725,7 +765,7 @@ def get_recording_features(message_name):
         "chat_channel": msg.chat_channel,
         "transcription_engine": _public_transcription_engine(msg),
         "status": (msg.audio_status if msg.audio_status in ("Queued", "Processing", "Failed")
-                   else ("Completed" if transcript_from_content(msg.content) else (msg.audio_status or "Not Processed"))),
+                   else ("Completed" if transcript_from_message(msg) else (msg.audio_status or "Not Processed"))),
         "error": msg.audio_error or "",
         "language": msg.audio_language or "",
         "can_retranscribe": bool(
@@ -733,7 +773,7 @@ def get_recording_features(message_name):
             bool(set(frappe.get_roles(_current_user())) & {"Chat Administrator", "System Manager"})
         ),
         "duration_seconds": msg.audio_duration_seconds or 0,
-        "transcript": transcript_from_content(msg.content),
+        "transcript": transcript_from_message(msg),
         "show_transcript": bool(cint(getattr(msg, "show_transcript", 0))),
         "hide_transcript": bool(cint(getattr(msg, "hide_transcript", 0))),
         "channel_show_transcript": bool(
@@ -976,7 +1016,7 @@ def get_visible_recording_transcripts(message_names):
         effective_show = (bool(cint(row.show_transcript)) or channel_enabled) and not bool(cint(row.hide_transcript))
         if not effective_show:
             continue
-        saved_transcript = transcript_from_content(row.content)
+        saved_transcript = transcript_from_message(row)
         results.append({
             "message_name": row.name,
             "status": "Completed" if saved_transcript else (row.audio_status or "Not Processed"),

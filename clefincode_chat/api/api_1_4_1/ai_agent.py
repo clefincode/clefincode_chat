@@ -540,31 +540,32 @@ def _scope_filters(channel, chat_topic=None, since_time=None, sub_channel=None, 
         filters.append(["creation", ">", since_time])
     return filters
 def _scope_messages(channel, chat_topic=None, since_time=None, sub_channel=None, parent_only=False):
-    """Pass transcript text from Message.content into the AI bot's scoped history.
-    Never use the deprecated audio_transcript column. The source HTML is stored
-    with a hidden data-cc-voice-transcript marker so chat views can control visibility.
+    """Pass plain recognized speech from voice messages into the AI bot history.
+    Prefer the hidden transcript fragment in Message.content and fall back to
+    the legacy audio_transcript field for older recordings. Never pass player HTML.
     """
     rows = frappe.get_all(
         "ClefinCode Chat Message",
         filters=_scope_filters(channel, chat_topic, since_time, sub_channel,
                                parent_only=parent_only),
-        fields=["name", "sender", "content", "creation", "chat_topic",
+        fields=["name", "sender", "content", "audio_transcript", "creation", "chat_topic",
                 "is_deleted", "message_type", "is_voice_clip", "audio_status"],
         order_by="creation asc, name asc",
         limit_page_length=0,
     )
     for row in rows:
         if int(row.get("is_voice_clip") or 0):
-            transcript = ""
-            if row.get("audio_status") == "Completed":
-                soup = BeautifulSoup(row.get("content") or "", "html.parser")
-                node = soup.find(attrs={"data-cc-voice-transcript": "1"})
-                transcript = node.get_text(separator=" ", strip=True) if node else ""
-            # Never pass the voice player's HTML/attachment path as spoken text.
-            row["content"] = (
-                "Voice message (transcribed): " + html.escape(transcript, quote=False)
-                if transcript else ""
-            )
+            # The saved transcript is authoritative. Do not require a matching
+            # audio_status value: legacy/retried jobs can leave that field stale.
+            soup = BeautifulSoup(row.get("content") or "", "html.parser")
+            node = soup.find(attrs={"data-cc-voice-transcript": "1"})
+            transcript = node.get_text(separator=" ", strip=True) if node else ""
+            # Older recordings may still store their recognized speech in the
+            # legacy audio_transcript column instead of the hidden content node.
+            transcript = transcript or str(row.get("audio_transcript") or "").strip()
+            # Flow receives the recognized speech itself as the user's text,
+            # never the audio player markup or a synthetic label.
+            row["content"] = transcript
     return rows
 def _get_scoped_summary(channel, chat_topic=None, sub_channel=None, parent_only=False):
     """Select summary by (parent channel, contributor sub-channel, topic)."""
@@ -1051,11 +1052,12 @@ def call_flow_agent(
                     f"Flow Agent '{agent_name}' completed without a text response."
                 )
 
-            response, output_suggestions = _extract_flow_suggestions(output)
+            # Strip any legacy marker from the visible answer. Chat suggestions
+            # must come only from Flow Session native events, never a second AI source.
+            response, _ = _extract_flow_suggestions(output)
             suggestions = []
             suggestion_source = None
             entries = []
-            run_payload = {}
 
             def _plain(value):
                 """Convert Flow/Frappe objects to plain dictionaries safely."""
@@ -1111,16 +1113,18 @@ def call_flow_agent(
                         )
                     if not isinstance(question, str):
                         continue
-                    question = " ".join(question.split()).strip()
+                    # Flow already validates its native replies. Preserve their
+                    # exact wording instead of shortening or rewriting the text.
+                    question = question.strip()
                     if question and question not in seen:
                         seen.add(question)
-                        cleaned.append(question[:180])
+                        cleaned.append(question)
                     if len(cleaned) >= 4:
                         break
                 return cleaned
 
             def _find_suggested_replies(value, depth=0):
-                """Find Flow's native suggested-replies payload in run/entry data."""
+                """Find Flow's native suggested-replies payload in a session event."""
                 if depth > 12:
                     return []
                 value = _plain(value)
@@ -1170,73 +1174,79 @@ def call_flow_agent(
                 return []
 
             try:
-                # Some Flow versions expose suggestions directly on Flow Run,
-                # while others append a replies_suggested entry to the session.
-                run_payload = _plain(run)
-                run_name = getattr(run, "name", None) or run_payload.get("name")
-                if run_name and frappe.db.exists("Flow Run", run_name):
-                    run_doc_payload = frappe.get_doc("Flow Run", run_name).as_dict()
-                    if isinstance(run_doc_payload, dict):
-                        run_payload.update(run_doc_payload)
+                # Flow's native replies are appended after run_ended as a separate
+                # post-response model call. A Completed Flow Run therefore does
+                # not guarantee that `replies_suggested` is already in the log.
+                # Poll the Flow Session for that exact durable event before
+                # returning the answer to Chat.
+                suggestion_wait_seconds = min(30, max(5, int(timeout)))
+                suggestion_deadline = time.monotonic() + suggestion_wait_seconds
+                native_suggestion_event_seen = False
 
-                suggestion_sources = [("flow_run", run_payload)]
+                def _read_new_flow_entries():
+                    entry_result = session.entries(path="active") or {}
+                    if isinstance(entry_result, dict):
+                        raw_entries = entry_result.get("entries", []) or []
+                    elif isinstance(entry_result, (list, tuple)):
+                        raw_entries = list(entry_result)
+                    else:
+                        raw_entries = []
 
-                entry_result = session.entries(path="active") or {}
-                if isinstance(entry_result, dict):
-                    raw_entries = entry_result.get("entries", []) or []
-                    # Some versions return suggestion metadata alongside entries.
-                    suggestion_sources.insert(0, ("session_entries_result", entry_result))
-                elif isinstance(entry_result, (list, tuple)):
-                    raw_entries = list(entry_result)
-                    suggestion_sources.insert(0, ("session_entries_result", entry_result))
-                else:
-                    raw_entries = []
-
-                entries = [_plain(entry) for entry in raw_entries]
-                # Prefer Flow's sequence number when present. Otherwise use
-                # the append-only boundary captured before this chat turn.
-                current_sequences = [
-                    int(entry.get("seq") or 0)
-                    for entry in entries
-                    if isinstance(entry, dict) and entry.get("seq") is not None
-                ]
-                if previous_seq and current_sequences:
-                    new_entries = [
-                        entry for entry in entries
-                        if isinstance(entry, dict)
-                        and entry.get("seq") is not None
-                        and int(entry.get("seq") or 0) > previous_seq
+                    current_entries = [_plain(entry) for entry in raw_entries]
+                    current_sequences = [
+                        int(entry.get("seq") or 0)
+                        for entry in current_entries
+                        if isinstance(entry, dict) and entry.get("seq") is not None
                     ]
-                else:
-                    new_entries = entries[previous_entry_count:]
 
-                # First inspect only entries created by this run, newest first.
-                for entry in reversed(new_entries):
-                    if not isinstance(entry, dict):
-                        continue
-                    entry_type = str(entry.get("type") or entry.get("event") or "").lower()
-                    if entry_type in ("user_message", "user-message"):
-                        break
-                    found = _find_suggested_replies(entry)
-                    if found:
-                        suggestions = found
-                        suggestion_source = "new_flow_session_entry"
-                        break
+                    # Prefer Flow's sequence number; use the original append-only
+                    # boundary only for older Flow versions without sequence IDs.
+                    if previous_seq and current_sequences:
+                        current_new_entries = [
+                            entry for entry in current_entries
+                            if isinstance(entry, dict)
+                            and entry.get("seq") is not None
+                            and int(entry.get("seq") or 0) > previous_seq
+                        ]
+                    else:
+                        current_new_entries = current_entries[previous_entry_count:]
 
-                # Fall back to the complete run/session payloads. The extractor
-                # searches only explicit suggestion fields/event types, so it
-                # won't mistake ordinary tool replies for suggestion chips.
-                if not suggestions:
-                    for source_name, source_value in suggestion_sources:
-                        suggestions = _find_suggested_replies(source_value)
-                        if suggestions:
-                            suggestion_source = source_name
+                    return current_entries, current_new_entries
+
+                while True:
+                    entries, new_entries = _read_new_flow_entries()
+
+                    # Flow's own UI reads replies_suggested entries after the
+                    # latest user_message. Mirror that same boundary so old
+                    # suggestions from previous turns can never leak into Chat.
+                    for entry in reversed(new_entries):
+                        if not isinstance(entry, dict):
+                            continue
+
+                        entry_type = str(
+                            entry.get("type") or entry.get("event") or ""
+                        ).strip().lower().replace("-", "_")
+
+                        if entry_type == "user_message":
                             break
 
-                if not suggestions:
-                    suggestions = _find_suggested_replies(new_entries)
-                    if suggestions:
-                        suggestion_source = "new_flow_entries_nested"
+                        if entry_type == "replies_suggested":
+                            native_suggestion_event_seen = True
+                            suggestions = _find_suggested_replies(entry)
+                            suggestion_source = (
+                                "flow_session_replies_suggested"
+                                if suggestions else "flow_session_replies_suggested_empty"
+                            )
+                            break
+
+                    # The native event itself is the completion signal, including
+                    # an empty event. If Flow produces no event (for example, a
+                    # model error or no valid follow-ups), stop after the grace
+                    # period rather than blocking the Chat worker indefinitely.
+                    if native_suggestion_event_seen or time.monotonic() >= suggestion_deadline:
+                        break
+
+                    time.sleep(0.5)
 
             except Exception:
                 frappe.log_error(
@@ -1244,19 +1254,12 @@ def call_flow_agent(
                     message=frappe.get_traceback(),
                 )
 
-            # Supports agents that emit the optional Chat metadata marker.
-            if not suggestions:
-                suggestions = _clean_replies(output_suggestions)
-                if suggestions:
-                    suggestion_source = "assistant_output_metadata"
-
             log_ai_event(
                 "flow_suggestions_extracted",
                 agent=agent_name,
                 suggestion_count=len(suggestions),
                 suggestion_source=suggestion_source,
                 entry_count=len(entries),
-                run_keys=sorted(run_payload.keys()) if isinstance(run_payload, dict) else [],
                 entry_types=[
                     str(entry.get("type") or entry.get("event") or "")
                     for entry in entries[-12:] if isinstance(entry, dict)

@@ -325,9 +325,9 @@ save_all_contacts(dialog) {
     this.$chat_info.find(".avatar-frame").css("font-size", "3.5em");
     await this.setup_sections();
     this.setup_events();
-    if (frappe.boot?.clefincode_chat_flow_supported && ["Group", "Contributor", "Topic"].includes(this.roomtype)) {
+    if (frappe.boot?.clefincode_chat_flow_supported && ["Direct", "Group", "Contributor", "Topic"].includes(this.roomtype)) {
       const $flow = $("<div>").addClass("p-4 chat-info-section cc-flow-info-section")
-        .css({ textAlign: "center", display: "none" });
+        .css({ textAlign: "start", display: "none" });
       const $exit = this.$chat_info.find(".exit-group, .leave-conversation").first();
       const $topic = this.$chat_info.find(".topic-info-editor-section").first();
       if (this.roomtype === "Topic" && $topic.length) $flow.insertAfter($topic);
