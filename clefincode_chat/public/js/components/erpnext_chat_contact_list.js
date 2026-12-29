@@ -1484,16 +1484,34 @@ async function get_channels_list_for_forward(email, limit, offset, query = "") {
   return await res.message; // {results, num_of_results}
 }
 export async function create_group(selected_contacts_list, user, creation_date = null) {
+  // Keep the Chat Profile identity explicit. AI profiles may have a synthetic
+  // Chat contact address but are not Frappe Users. Send a JSON string for
+  // consistent handling across Frappe request parsers/versions.
+  const participants = (Array.isArray(selected_contacts_list) ? selected_contacts_list : [])
+    .filter((item) => item && item.profile_id)
+    .map((item) => ({
+      profile_id: item.profile_id,
+      email: item.email || null,
+      name: item.name || null,
+      platform: item.platform || "Chat",
+      platform_profile: item.platform_profile || null,
+      platform_gateway: item.platform_gateway || null,
+    }));
+
   const res = await frappe.call({
     method: "clefincode_chat.api.api_1_4_1.api.create_group",
     args: {
-      selected_contacts_list: selected_contacts_list,
+      selected_contacts_list: JSON.stringify(participants),
       user: user,
       creation_date: creation_date,
     },
     freeze: true,
   });
-  return await res.message.results;
+
+  if (!res.message || !Array.isArray(res.message.results) || !res.message.results[0]?.room) {
+    throw new Error(__("The group could not be created. Please check the server Error Log."));
+  }
+  return res.message.results;
 }
 
 async function get_contacts_for_adding_to_group(

@@ -680,31 +680,108 @@ def create_channel(channel_name, users, type, last_message, creator_email, creat
     return {"results": [{"room": room_doc.name}]}
 # ==========================================================================================
 @frappe.whitelist()
-def create_group(selected_contacts_list , user , creation_date = None):
-    platform = ""
-    creation_date = datetime.datetime.utcnow()
+def create_group(selected_contacts_list, user, creation_date=None):
+    """Create a group with ordinary users and AI Chat Profiles.
+
+    AI profiles are identified by their explicit profile_id, not by treating
+    their synthetic Chat contact address as a Frappe User. Flow bots also get
+    the same owner/join metadata as bots added later from the group UI.
+    """
+    if isinstance(selected_contacts_list, str):
+        try:
+            participants = json.loads(selected_contacts_list or "[]")
+        except (TypeError, ValueError):
+            frappe.throw("Invalid group member list.")
+    elif isinstance(selected_contacts_list, (list, tuple)):
+        participants = list(selected_contacts_list)
+    else:
+        frappe.throw("Invalid group member list.")
+
+    if not isinstance(participants, list):
+        frappe.throw("Invalid group member list.")
+
+    current_user = frappe.session.user
+    if not current_user or current_user == "Guest":
+        frappe.throw("Please sign in before creating a group.", exc=frappe.PermissionError)
+    # Do not let a client-supplied creator identity become the group owner.
+    creator_email = current_user
+    creation_date = frappe.utils.now_datetime()
+
     room_doc = frappe.get_doc({
-        'doctype': 'ClefinCode Chat Channel',
-        'type': "Group",
-        'channel_creator' : user,
-        'is_parent' : 1,
-        'creation_date' : creation_date,
-        'modified_date': creation_date,
+        "doctype": "ClefinCode Chat Channel",
+        "type": "Group",
+        "channel_creator": creator_email,
+        "is_parent": 1,
+        "creation_date": creation_date,
+        "modified_date": creation_date,
     })
-    room_doc.append("members" , {"profile_id" : get_profile_id(user) , "user" : user , "platform" : "Chat" ,"unread_messages" : 0 , "is_admin" : 1})    
+    room_doc.append("members", {
+        "profile_id": get_profile_id(creator_email),
+        "user": creator_email,
+        "platform": "Chat",
+        "active": 1,
+        "unread_messages": 0,
+        "is_admin": 1,
+        "is_removed": 0,
+    })
     room_doc.insert(ignore_permissions=True)
-    share_doctype("ClefinCode Chat Channel", room_doc.name, user)
+    share_doctype("ClefinCode Chat Channel", room_doc.name, creator_email)
 
-    email_dict = {}
+    seen_profiles = {get_profile_id(creator_email)}
+    for participant in participants:
+        if not isinstance(participant, dict):
+            continue
 
-    for user in json.loads(selected_contacts_list):
-        room_doc.append("members" , {"profile_id" : get_profile_id(user["email"]) , "user" : user["email"] , "platform" : user["platform"], "platform_profile": user.get("platform_profile"), "platform_gateway": user.get("platform_gateway")})
-        share_doctype("ClefinCode Chat Channel", room_doc.name, user["email"])    
+        contact_email = (participant.get("email") or "").strip()
+        profile_id = (participant.get("profile_id") or "").strip()
+        if not profile_id and contact_email:
+            profile_id = get_profile_id(contact_email)
+        if not profile_id or profile_id in seen_profiles:
+            continue
+        seen_profiles.add(profile_id)
+
+        profile = frappe.db.get_value(
+            "ClefinCode Chat Profile", profile_id,
+            ["is_ai_bot", "is_deleted"], as_dict=True,
+        )
+        if not profile:
+            frappe.throw(f"Chat Profile '{profile_id}' does not exist.")
+        if cint(profile.is_deleted):
+            frappe.throw(f"Deleted Chat Profile '{profile_id}' cannot be added to a group.")
+
+        is_ai_bot = bool(cint(profile.is_ai_bot))
+        flow_fields = {}
+        if is_ai_bot:
+            bot_kind = _get_ai_chat_profile_kind(profile_id)
+            if not bot_kind:
+                frappe.throw(
+                    f"AI assistant '{profile_id}' is not configured with an enabled Flow Agent "
+                    "or a valid AI Response profile."
+                )
+            if bot_kind == "flow":
+                flow_fields = _flow_bot_membership_fields(profile_id, creation_date)
+
+        # AI Chat Profiles are profile-only participants. Their contact address
+        # is for discovery/display and must never be stored as a User identity.
+        member_user = None if is_ai_bot else (contact_email or None)
+        platform = "Chat" if is_ai_bot else (participant.get("platform") or "Chat")
+        room_doc.append("members", {
+            "profile_id": profile_id,
+            "user": member_user,
+            "platform": platform,
+            "platform_profile": participant.get("platform_profile"),
+            "platform_gateway": participant.get("platform_gateway"),
+            "active": 1,
+            "is_removed": 0,
+            **flow_fields,
+        })
+
+        if member_user and platform == "Chat":
+            share_doctype("ClefinCode Chat Channel", room_doc.name, member_user)
 
     room_doc.save(ignore_permissions=True)
     frappe.db.commit()
-
-    return {"results" : [{"room" : room_doc.name  , "room_name" : room_doc.get_group_name()}]}
+    return {"results": [{"room": room_doc.name, "room_name": room_doc.get_group_name()}]}
 # ==========================================================================================
 def _flow_bot_membership_fields(profile_id, joined_at=None):
     """Return ownership metadata only for a real Flow-backed AI Chat profile.
@@ -2915,16 +2992,36 @@ def _provider_bot_members(channel_doc, msg):
     return list(members.values())
 
 
-def _provider_message_sender(channel_doc, msg):
-    sender = getattr(msg, "sender_email", None)
-    if not sender or sender == "Guest" or sender != frappe.session.user:
+def _provider_message_sender(channel_doc, msg, require_current_user=True):
+    """Resolve and validate the human author for a provider-bot turn.
+
+    During the request, the sender must be the authenticated session user.
+    A queued worker may run under a different Frappe session identity, so the
+    worker path revalidates the persisted sender by temporarily checking the
+    channel membership as that sender instead of comparing against the worker.
+    """
+    sender = (getattr(msg, "sender_email", None) or "").strip()
+    if not sender or sender == "Guest":
         return None
+    if require_current_user and sender != frappe.session.user:
+        return None
+
     profile_id = get_profile_id(sender)
     if not profile_id or cint(frappe.db.get_value("ClefinCode Chat Profile", profile_id, "is_ai_bot")):
         return None
     if frappe.db.exists("ClefinCode Chat Profile", msg.sender) and msg.sender != profile_id:
         return None
-    _assert_flow_message_sender_and_membership(msg, channel_doc)
+
+    previous_user = frappe.session.user
+    try:
+        if previous_user != sender:
+            if require_current_user:
+                return None
+            frappe.set_user(sender)
+        _assert_flow_message_sender_and_membership(msg, channel_doc)
+    finally:
+        if frappe.session.user != previous_user:
+            frappe.set_user(previous_user)
     return profile_id
 
 
@@ -2949,8 +3046,12 @@ def process_provider_ai_reply(chat_message_name, bot_profile_id):
         return
     msg = frappe.get_doc("ClefinCode Chat Message", chat_message_name)
     channel = frappe.get_doc("ClefinCode Chat Channel", msg.chat_channel)
-    sender = _provider_message_sender(channel, msg)
+    sender = _provider_message_sender(channel, msg, require_current_user=False)
     if not sender:
+        log_ai_event("ai_skip", chat_message=msg.name,
+                     reason="provider_worker_sender_validation_failed",
+                     worker_user=frappe.session.user,
+                     sender_email=getattr(msg, "sender_email", None))
         return
     member = next((row for row in _provider_bot_members(channel, msg)
                    if row.profile_id == bot_profile_id), None)
@@ -6139,34 +6240,51 @@ def get_topic_messages(chat_topic):
 ######################################## Contacts ###########################################
 #############################################################################################
 @frappe.whitelist()
-def get_contacts(user_email):    
-    contacts_list = frappe.db.sql(f"""
-    SELECT DISTINCT ChatProfile.name AS profile_id, ChatProfile.full_name, Contact.user AS user_id, User.enabled
-    FROM `tabClefinCode Chat Profile` AS ChatProfile
-    INNER JOIN `tabContact` AS Contact ON Contact.name = ChatProfile.contact
-    LEFT OUTER JOIN `tabUser` AS User ON User.name = Contact.user                     
-    WHERE (User.enabled = 1 OR User.enabled IS NULL)
-    {"" if flow_supported() else "AND COALESCE(ChatProfile.flow_agent, '') = ''"}
-    ORDER BY Contact.user DESC
+def get_contacts(user_email):
+    contacts_list = frappe.db.sql("""
+        SELECT DISTINCT
+            ChatProfile.name AS profile_id,
+            ChatProfile.full_name,
+            ChatProfile.is_ai_bot,
+            Contact.user AS user_id,
+            User.enabled
+        FROM `tabClefinCode Chat Profile` AS ChatProfile
+        INNER JOIN `tabContact` AS Contact
+            ON Contact.name = ChatProfile.contact
+        LEFT OUTER JOIN `tabUser` AS User
+            ON User.name = Contact.user
+        WHERE (User.enabled = 1 OR User.enabled IS NULL)
+        ORDER BY Contact.user DESC
     """, as_dict=True)
-        
+
     filtered_contacts = []
+
     if is_limited_user(user_email):
         filtered_contacts = [
-            contact for contact in contacts_list if contact.get("user_id") and not is_limited_user(contact.get("user_id"))
+            contact for contact in contacts_list
+            if contact.get("user_id")
+            and not is_limited_user(contact.get("user_id"))
         ]
     else:
         filtered_contacts = contacts_list
 
     for contact in filtered_contacts:
-        # Fetch contact details
         contact['contact_details'] = frappe.db.sql("""
-            SELECT contact_info, type AS contact_type,verified, `default`
+            SELECT
+                contact_info,
+                type AS contact_type,
+                verified,
+                `default`
             FROM `tabClefinCode Chat Profile Contact Details`
             WHERE parent = %s
         """, (contact['profile_id'],), as_dict=True)
 
-    return {"results": [{"contacts": filtered_contacts}]}     
+    return {
+        "results": [{
+            "contacts": filtered_contacts
+        }]
+    }
+ 
 # ==========================================================================================  
 @frappe.whitelist()
 def get_contacts_for_website(user_email, limit=20, offset=0, search_text=None):
