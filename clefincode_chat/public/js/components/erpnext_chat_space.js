@@ -8396,13 +8396,14 @@ async getFirstRealTopicMessageName(topicName) {
 
         $message_element.append($contentToAppend);
 
-        // Flow follow-up suggestions: put the selected question in the
-        // Quill composer, then use the existing Send button handler so the
-        // normal press_enter lock and message-send flow are preserved.
+        // Flow follow-up suggestions: clicking a suggestion sends it as the
+        // next user turn through the existing chat composer and API. Because
+        // the backend stores the Flow Session per chat scope, this continues
+        // the same Flow conversation.
         if (frappe.boot?.clefincode_chat_flow_supported) $message_element.on(
           "click.ccFlowSuggestion",
           'a.cc-flow-suggestion[href^="#cc-flow-suggestion:"]',
-          (event) => {
+          async (event) => {
             event.preventDefault();
             event.stopPropagation();
 
@@ -8417,21 +8418,45 @@ async getFirstRealTopicMessageName(topicName) {
               console.warn("Invalid Flow suggestion link", error);
               return;
             }
-            if (!question || this.press_enter === 1) return;
+            if (!question) return;
 
-            const quill = this.type_message_input?.quill;
-            const $sendButton = this.$chat_actions?.find(".message-send-button");
-            if (!quill || !$sendButton?.length) {
-              console.warn("Flow suggestion could not be sent: chat editor or Send button is unavailable.");
-              return;
+            const $editor = this.$chat_space.find(".type-message .ql-editor");
+            if (!$editor.length) return;
+
+            // Prevent duplicate submissions from rapid/double clicks and from
+            // overlapping composer sends. The selected chip stays disabled after
+            // success so the same suggestion cannot be accidentally sent twice.
+            const $suggestion = $(event.currentTarget);
+            if (
+              $suggestion.attr("aria-disabled") === "true" ||
+              $suggestion.attr("data-cc-sent") === "true" ||
+              this._flowSuggestionSendInProgress ||
+              this.press_enter === 1
+            ) return;
+
+            this._flowSuggestionSendInProgress = true;
+            this.press_enter = 1;
+            $suggestion.attr("aria-disabled", "true");
+            $editor.text(question).trigger("input");
+
+            try {
+              await this.handle_send_message();
+              $suggestion.attr("data-cc-sent", "true");
+            } catch (error) {
+              // Keep the selected text available for retry if the request fails.
+              if ($editor.length && !$editor.text().trim()) {
+                $editor.text(question).trigger("input");
+              }
+              $suggestion.attr("aria-disabled", "false");
+              console.error("Failed to send Flow suggestion", error);
+              frappe.show_alert({
+                message: __("Could not send the suggested reply. Please try again."),
+                indicator: "red"
+              });
+            } finally {
+              this.press_enter = 0;
+              this._flowSuggestionSendInProgress = false;
             }
-
-            // Quill keeps its internal document in sync and creates <p>...</p>.
-            quill.setText(question);
-            quill.setSelection(Math.max(0, quill.getLength() - 1), 0);
-
-            // Trigger the same click handler used by the normal Send button.
-            $sendButton.trigger("click");
           }
         );
 

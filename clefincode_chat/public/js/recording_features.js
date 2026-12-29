@@ -353,7 +353,14 @@
                 message_name: name, force, language
             }, 'POST');
             const current = stateCache.get(name) || {};
-            stateCache.set(name, { ...current, status: response.status || 'Queued', error: '' });
+            const status = response.status || 'Queued';
+            stateCache.set(name, {
+                ...current,
+                status,
+                error: '',
+                transcription_configured: status !== 'Not Configured',
+                configuration_message: response.message || ''
+            });
             renderMessage(name);
         } catch (error) {
             showError(error);
@@ -408,6 +415,14 @@
                 copy.setAttribute('dir', 'auto');
                 body.appendChild(copy);
                 addLanguageRetry(name, body, status);
+            } else if (status === 'Not Configured') {
+                heading.textContent = say('Voice transcription is not configured');
+                const detail = element('div', {
+                    className: 'cc-transcript-status-detail',
+                    text: (stateCache.get(name) || {}).configuration_message ||
+                        say('Please ask a chat administrator to configure an Audio Transcription Agent for this chat.')
+                });
+                body.appendChild(detail);
             } else if (status === 'Failed') {
                 heading.textContent = say('Transcription status');
                 const detail = element('div', {
@@ -498,14 +513,17 @@
                     ...state, status: info.status || "Not Processed",
                     transcript: info.transcript || "",
                     language: info.language || "",
-                    can_retranscribe: !!info.can_retranscribe
+                    can_retranscribe: !!info.can_retranscribe,
+                    transcription_configured: info.transcription_configured !== false,
+                    configuration_message: info.configuration_message || ""
                 });
                 renderMessage(name);
 
                 // If a transcript is already saved, show it without reprocessing.
                 // Also do not enqueue a duplicate when a worker is already running.
                 if (String(info.transcript || "").trim() ||
-                        info.status === "Queued" || info.status === "Processing") {
+                        info.status === "Queued" || info.status === "Processing" ||
+                        info.status === "Not Configured") {
                     return;
                 }
 
@@ -516,8 +534,13 @@
                     message_name: name, force: 0
                 }, "POST");
                 const latest = stateCache.get(name) || {};
+                const queuedStatus = queued.status || "Queued";
                 stateCache.set(name, {
-                    ...latest, status: queued.status || "Queued", error: ""
+                    ...latest,
+                    status: queuedStatus,
+                    error: "",
+                    transcription_configured: queuedStatus !== "Not Configured",
+                    configuration_message: queued.message || ""
                 });
                 renderMessage(name); // Starts polling if queued/processing.
             } catch (error) {
@@ -604,8 +627,15 @@
                 const info = await call("get_recording_features", { message_name: name });
                 const latest = stateCache.get(name);
                 if (!latest || !(latest.effective_show || manualOpen.has(name))) return;
-                stateCache.set(name, { ...latest, status: info.status, transcript: info.transcript || "",
-                    language: info.language || "", can_retranscribe: !!info.can_retranscribe });
+                stateCache.set(name, {
+                    ...latest,
+                    status: info.status,
+                    transcript: info.transcript || "",
+                    language: info.language || "",
+                    can_retranscribe: !!info.can_retranscribe,
+                    transcription_configured: info.transcription_configured !== false,
+                    configuration_message: info.configuration_message || ""
+                });
                 renderMessage(name);
                 if (info.status === "Completed" || info.status === "Failed") return;
                 if (info.status !== "Processing" && info.status !== "Queued") return;
@@ -625,9 +655,16 @@
             let info = await call("get_recording_features", { message_name: name });
             const state = stateCache.get(name) || { show_transcript: info.show_transcript,
                 channel_show_transcript: info.channel_show_transcript, can_manage: false };
-            stateCache.set(name, { ...state, status: info.status, transcript: info.transcript || "",
-                language: info.language || "", can_retranscribe: !!info.can_retranscribe,
-                effective_show: !!(state.show_transcript || state.channel_show_transcript) });
+            stateCache.set(name, {
+                ...state,
+                status: info.status,
+                transcript: info.transcript || "",
+                language: info.language || "",
+                can_retranscribe: !!info.can_retranscribe,
+                transcription_configured: info.transcription_configured !== false,
+                configuration_message: info.configuration_message || "",
+                effective_show: !!(state.show_transcript || state.channel_show_transcript)
+            });
             renderMessage(name);
             if (info.status === "Queued" || info.status === "Processing") {
                 void pollTranscript(name);
@@ -1098,13 +1135,16 @@
             value.style.cssText = "font-weight:500;overflow-wrap:anywhere;";
             host.appendChild(value);
         }
-        const caption = element("div", {
-            text: parent && !selected && effective
+        const captionText = info.can_manage && !(info.available_transcription_agents || []).length
+            ? (info.configuration_message || say(
+                "No Audio Transcription Agent is configured. Create one in ClefinCode AI Agent Profile."
+            ))
+            : (parent && !selected && effective
                 ? say("Inherited from the parent channel")
                 : (info.can_manage
                     ? say("Only audio transcription profiles are listed.")
-                    : say("Only channel administrators can change this agent."))
-        });
+                    : say("Only channel administrators can change this agent.")));
+        const caption = element("div", { text: captionText });
         caption.style.cssText = "font-size:11px;color:var(--text-muted,#777);margin-top:6px;";
         host.appendChild(caption);
         return host;

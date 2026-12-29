@@ -12,6 +12,7 @@ export default class ChatPortalSpace {
     this.profile = opts.profile;
     this.chat_bubble = opts.chat_bubble;
     this.is_first_message = 1;
+    this.is_sending_message = false;
     this.setup();
     this.messageCache = new Map();
     this.reply_to_message_name = null;
@@ -613,10 +614,39 @@ async makeReplySnippet(replyMsgName, maxLen = 80) {
   return { sender: original.sender || "", text };
 }
   async setup() {
-    this.$chatbot_space = $(document.createElement("div")).addClass(
-      "chatbot-space"
+    const homepageChatbox = document.querySelector("#chatwithus .chatbox");
+    const isGuest = frappe.session && frappe.session.user === "Guest";
+
+    this.is_homepage_chat = Boolean(
+      isGuest &&
+      homepageChatbox &&
+      homepageChatbox.querySelector(".chatspace") &&
+      homepageChatbox.querySelector(".chat-actions") &&
+      homepageChatbox.querySelector(".type-message") &&
+      homepageChatbox.querySelector(".send-message-button")
     );
-    this.setup_header();
+
+    this.homepageChatElements = this.is_homepage_chat
+      ? {
+          chatbox: homepageChatbox,
+          chatspace: homepageChatbox.querySelector(".chatspace"),
+          actions: homepageChatbox.querySelector(".chat-actions"),
+        }
+      : null;
+
+    if (this.is_homepage_chat) {
+      // Reuse the real homepage elements. Do not move them into the hidden
+      // floating chat widget created by the ClefinCode Chat launcher.
+      this.$chatbot_space = $(this.homepageChatElements.chatbox).addClass(
+        "chatbot-space"
+      );
+    } else {
+      this.$chatbot_space = $(document.createElement("div")).addClass(
+        "chatbot-space"
+      );
+      this.setup_header();
+    }
+
     await this.setup_container();
     await this.setup_actions();
     this.setup_events();
@@ -659,14 +689,25 @@ async makeReplySnippet(replyMsgName, maxLen = 80) {
   this.$chatbot_space.append(header_html);
 }
   async setup_container() {
-    this.$chatbot_container = $(document.createElement("div")).addClass(
-      "chatbot-container"
-    );
-    this.$chatbot_space.append(this.$chatbot_container);
+    if (this.is_homepage_chat) {
+      this.$chatbot_container = $(this.homepageChatElements.chatspace).addClass(
+        "chatbot-container"
+      );
+      // Remove the static fallback welcome markup before rendering the
+      // component-managed messages, preventing duplicate welcome bubbles.
+      this.$chatbot_container.empty();
+    } else {
+      this.$chatbot_container = $(document.createElement("div")).addClass(
+        "chatbot-container"
+      );
+      this.$chatbot_space.append(this.$chatbot_container);
+    }
+
     if (this.profile.is_verified == 0) {
       const configuredWelcomeMessage = erpnext_chat_app.res.welcome_message;
-      const welcomeMessage =
-        configuredWelcomeMessage && configuredWelcomeMessage !== "null"
+      const welcomeMessage = this.is_homepage_chat
+        ? "Hello! Got a question or need support? Our experts are just a message away."
+        : configuredWelcomeMessage && configuredWelcomeMessage !== "null"
           ? configuredWelcomeMessage
           : __("How can we help you?");
 
@@ -696,6 +737,12 @@ async makeReplySnippet(replyMsgName, maxLen = 80) {
     }
   }
   async setup_actions() {
+    if (this.is_homepage_chat) {
+      this.$chatbot_action = $(this.homepageChatElements.actions);
+      this.$chatbot_action.find(".send-message-button").attr("type", "button");
+      return;
+    }
+
     this.$chatbot_action = $(document.createElement("div")).addClass(
       "chat-space-actions"
     );
@@ -718,14 +765,25 @@ async makeReplySnippet(replyMsgName, maxLen = 80) {
     const me = this;
     me.$chatbot_space.off(".portal");
     me.$chatbot_container.off(".portal");
+    me.$chatbot_action.off(".portal");
     $(document).off(".portal");
-    this.$chatbot_space.find(".close-chat-window").on("click", function () {
-      me.chat_bubble.portal_chat_icon();
-      $("#chat-bubble").fadeIn(150);
+    this.$chatbot_space.find(".close-chat-window").on("click.portal", function () {
+      if (me.chat_bubble) {
+        me.chat_bubble.portal_chat_icon();
+        $("#chat-bubble").fadeIn(150);
+      }
     });
-    this.$chatbot_action.find(".message-send-button").on("click", function () {
-      me.handle_send_message();
-    });
+
+    const sendButtonSelector = this.is_homepage_chat
+      ? ".send-message-button"
+      : ".message-send-button";
+
+    this.$chatbot_action.find(sendButtonSelector)
+      .off("click.portal")
+      .on("click.portal", function (event) {
+        event.preventDefault();
+        me.handle_send_message();
+      });
     //-----------edit----------
     me.$chatbot_container.on("click.portal", ".edit-btn", function (e) {
   e.stopPropagation();
@@ -805,14 +863,14 @@ me.$chatbot_container.on("click.portal", ".message-reactions, .message-reactions
   await me.openReactionsDialog(messageName, null);
 });
 //--------------------------------
-    this.$chatbot_action.find(".type-message").keyup(function (e) {
-      if (e.which === 13) {
-        e.preventDefault();
-        if (!e.shiftKey) {
+    this.$chatbot_action.find(".type-message")
+      .off("keydown.portal")
+      .on("keydown.portal", function (e) {
+        if ((e.key === "Enter" || e.which === 13) && !e.shiftKey) {
+          e.preventDefault();
           me.handle_send_message();
         }
-      }
-    });
+      });
 me.$chatbot_container.on("click.portal", ".message-bubble", function (e) {
   e.stopPropagation();
   me.$chatbot_container.find(".message-actions").css("display", "none");
@@ -859,7 +917,7 @@ this.$chatbot_container.on("click", ".reply-btn", async function (e) {
   let $host = me.$chatbot_space.children(".reply-preview-host");
   if (!$host.length) {
     $host = $('<div class="reply-preview-host"></div>');
-    me.$chatbot_space.find(".chat-space-actions").before($host);
+    me.$chatbot_space.find(".chat-space-actions, .chat-actions").first().before($host);
   }
   $host.html(`
     <div class="reply-preview">
@@ -954,6 +1012,8 @@ me.$chatbot_space.on("click.portal", ".search-clear", () => {
 }
  setup_socket() {
   const me = this;
+  if (!me.profile || !me.profile.room) return;
+
   frappe.realtime.on(me.profile.room, function (res) {
     if (res.realtime_type == "send_message") {
       me.receive_message(res, get_t(res.send_date));
@@ -986,6 +1046,7 @@ me.$chatbot_space.on("click.portal", ".search-clear", () => {
   });
 }
   render() {
+    if (this.is_homepage_chat) return;
     this.$wrapper.append(this.$chatbot_space);
   }
   async receive_message(res, time) {
@@ -1036,7 +1097,12 @@ me.$chatbot_space.on("click.portal", ".search-clear", () => {
   async setup_messages(messages_list) {
     await this.make_messages_html(messages_list);
     this.$chatbot_container.html(this.message_html);
-    this.$chatbot_space.append(this.$chatbot_container);
+
+    // On the homepage, .chatspace is already in the correct position above
+    // the input. Re-appending it would move it below .chat-actions.
+    if (!this.is_homepage_chat) {
+      this.$chatbot_space.append(this.$chatbot_container);
+    }
   }
   async make_messages_html(messages_list) {
     this.prevMessage = {};
@@ -1322,78 +1388,118 @@ const textLabel = previewText
   return $recipient_element;
 } //END make_message
   async handle_send_message() {
-    if (this.$chatbot_space.find(".type-message").val().length == 0) {
-      return;
-    }
-     let res=null;
-    let content = this.$chatbot_space.find(".type-message").val();
-    let localReplyPreview = null;
-    if (this.reply_to_message_name) {
-        const snip = await this.makeReplySnippet(this.reply_to_message_name, 120);
-        const safeText = frappe.utils.escape_html(snip.text || "");
-        localReplyPreview = {
-          type: "text",
-          text: snip.text,
-          sender: snip.sender,
-          original_message_name: this.reply_to_message_name,
-  };
-  // content = `
-  //   <div class="reply-link" data-jump="${this.reply_to_message_name}" style="
-  //     border-left:3px solid #0d6efd;background:#f1f3f5;
-  //     padding:6px 8px;margin-bottom:6px;border-radius:6px;cursor:pointer;font-size:12px;
-  //   ">
-  //     <div style="font-weight:600;">${frappe.utils.escape_html(snip.sender || "")}</div>
-  //     <div style="opacity:.85;">${safeText}</div>
-  //   </div>
-  //   <div>${frappe.utils.escape_html(this.$chatbot_space.find(".type-message").val())}</div>
-  // `;
-}
-    this.is_link = null;
-    // const text_content = content
-  if (this.is_first_message == 1 && this.profile.is_verified == 0) {
-  this.is_first_message = 0;
-   this.$chatbot_action.find(".type-message").val("");  
-  const tempName = await this.renderLocalOutgoing(content);
-  const results = await create_guest_profile_and_channel(
-    content,
-    this.profile.user,
-    this.profile.user_email,
-    get_current_datetime()
-  );
-  localStorage.setItem("guest_token", results.token);
-  this.profile.token = results.token;
-  this.profile.room = results.room;
-  this.profile.respondent_user = results.respondent_user;
-  this.profile.is_verified = 1;
-  this.setup_socket();
-  get_messages(this.profile.room).then((msgs) => {
-    const last = Array.isArray(msgs) && msgs.length ? msgs[msgs.length - 1] : null;
-    if (last?.message_name) {
-      this.renameRenderedMessage(tempName, last.message_name);
-      const cached = this.messageCache.get(last.message_name) || {};
-      cached.content = last.content || cached.content;
-      cached.is_edited = last.is_edited || 0;
-      cached.is_deleted = last.is_deleted || 0;
-      this.messageCache.set(last.message_name, cached);
-    }
-  }).catch(() => {});
-  return;
-} else {
-      const guest_message_info = {
-        content: content,  // && content.length == 1 ? content.prop("outerHTML") : content,
+    const $input = this.$chatbot_action
+      ? this.$chatbot_action.find(".type-message").first()
+      : this.$chatbot_space.find(".type-message").first();
+    const content = String($input.val() || "").trim();
+
+    if (!content || this.is_sending_message) return;
+
+    this.is_sending_message = true;
+    let tempName = null;
+    let firstMessageCreated = false;
+
+    try {
+      this.is_link = null;
+
+      if (this.is_first_message === 1 && Number(this.profile.is_verified) === 0) {
+        // Show the outgoing message immediately, then replace its temporary ID
+        // with the persisted message ID returned by API 1_4_1.
+        tempName = await this.renderLocalOutgoing(content);
+
+        const results = await create_guest_profile_and_channel(
+          content,
+          this.profile.user,
+          this.profile.user_email,
+          get_current_datetime()
+        );
+
+        if (!results || !results.room || !results.token || !results.respondent_user) {
+          throw new Error("The chat session could not be created. Please try again.");
+        }
+
+        firstMessageCreated = true;
+        this.is_first_message = 0;
+        localStorage.setItem("guest_token", results.token);
+        this.profile.token = results.token;
+        this.profile.room = results.room;
+        this.profile.respondent_user = results.respondent_user;
+        this.profile.is_verified = 1;
+        $input.val("");
+
+        this.setup_socket();
+
+        // The first message is created by create_guest_profile_and_channel.
+        // Reload it to replace the temporary message ID with its database ID.
+        try {
+          const messages = await get_messages(this.profile.room);
+          const lastMessage = Array.isArray(messages) && messages.length
+            ? messages[messages.length - 1]
+            : null;
+
+          if (lastMessage && lastMessage.message_name && tempName) {
+            this.renameRenderedMessage(tempName, lastMessage.message_name);
+            const cached = this.messageCache.get(lastMessage.message_name) || {};
+            cached.content = lastMessage.content || cached.content;
+            cached.sender = lastMessage.sender || this.profile.user;
+            cached.sender_email = lastMessage.sender_email || this.profile.user_email;
+            cached.is_edited = lastMessage.is_edited || 0;
+            cached.is_deleted = lastMessage.is_deleted || 0;
+            this.messageCache.set(lastMessage.message_name, cached);
+          }
+        } catch (historyError) {
+          console.warn("The first chat message was sent, but history could not be refreshed:", historyError);
+        }
+
+        scroll_to_bottom(this.$chatbot_container);
+        return;
+      }
+
+      if (!this.profile.room || !this.profile.respondent_user) {
+        throw new Error("The chat session is not ready. Please refresh the page and try again.");
+      }
+
+      const result = await send_message({
+        content,
         room: this.profile.room,
         sender: this.profile.user,
         sender_email: this.profile.user_email,
         send_date: get_current_datetime(),
         respondent_user: this.profile.respondent_user,
-        reply_to_message_name:this.reply_to_message_name,
-      };
-      this.$chatbot_action.find(".type-message").val("");    
-      res=await send_message(guest_message_info);
+        reply_to_message_name: this.reply_to_message_name,
+      });
+
+      if (!result || !result.message_name) {
+        throw new Error("The server did not confirm that your message was sent.");
+      }
+
+      $input.val("");
       this.reply_to_message_name = null;
       this.$chatbot_space.find(".reply-preview-host").remove();
-      scroll_to_bottom(this.$chatbot_container); 
+
+      // Render from the API response as well as listening for realtime events.
+      // receive_message() ignores an already-rendered message, preventing duplicates.
+      await this.receive_message(result, get_t(result.send_date));
+      scroll_to_bottom(this.$chatbot_container);
+    } catch (error) {
+      console.error("ClefinCode Chat: message send failed", error);
+
+      if (tempName && !firstMessageCreated) {
+        this.$chatbot_container.find(`#msg-${tempName}`).remove();
+        this.messageCache.delete(tempName);
       }
+
+      const errorMessage = error && error.message
+        ? error.message
+        : __("Please try again.");
+
+      frappe.msgprint({
+        title: __("Message not sent"),
+        message: frappe.utils.escape_html(errorMessage),
+      });
+    } finally {
+      this.is_sending_message = false;
+    }
   } //End handle_send_message
 } // END Class
 async function create_guest_profile_and_channel(
@@ -1404,7 +1510,7 @@ async function create_guest_profile_and_channel(
 ) {
   const res = await frappe.call({
     method:
-      "clefincode_chat.api.api_1_0_1.chat_portal.create_guest_profile_and_channel",
+      "clefincode_chat.api.api_1_4_1.chat_portal.create_guest_profile_and_channel",
     args: {
       content: content,
       sender: sender,

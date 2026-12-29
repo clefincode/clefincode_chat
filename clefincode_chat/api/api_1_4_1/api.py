@@ -748,6 +748,56 @@ def _flow_bot_membership_fields(profile_id, joined_at=None):
     }
 
 
+def _get_ai_chat_profile_kind(profile_id):
+    """Return the supported backend kind for an active AI Chat Profile.
+
+    Flow-backed profiles take precedence, matching ClefinCodeChatProfile.validate.
+    Provider-backed profiles must point to an AI Response profile; transcription
+    profiles must never appear in the chat mention picker.
+    """
+    if not profile_id:
+        return None
+
+    profile = frappe.db.get_value(
+        "ClefinCode Chat Profile",
+        profile_id,
+        ["is_ai_bot", "is_deleted", "flow_agent", "ai_agent_profile"],
+        as_dict=True,
+    )
+    if not profile or not cint(profile.is_ai_bot) or cint(profile.is_deleted):
+        return None
+
+    flow_agent = (profile.flow_agent or "").strip()
+    if flow_agent:
+        if not flow_supported():
+            return None
+        if not frappe.db.exists("Flow Agent", flow_agent):
+            return None
+        if not cint(frappe.db.get_value("Flow Agent", flow_agent, "enabled")):
+            return None
+        return "flow"
+
+    ai_agent_profile = (profile.ai_agent_profile or "").strip()
+    if not ai_agent_profile or not frappe.db.exists(
+        "ClefinCode AI Agent Profile", ai_agent_profile
+    ):
+        return None
+
+    # Older AI Agent Profile records without agent_purpose are AI Response
+    # profiles by convention. Never expose Audio Transcription profiles as bots.
+    ai_meta = frappe.get_meta("ClefinCode AI Agent Profile")
+    purpose = "AI Response"
+    if ai_meta.has_field("agent_purpose"):
+        purpose = (
+            frappe.db.get_value(
+                "ClefinCode AI Agent Profile", ai_agent_profile, "agent_purpose"
+            )
+            or "AI Response"
+        ).strip()
+
+    return "provider" if purpose == "AI Response" else None
+
+
 @frappe.whitelist()
 def create_sub_channel(new_contributors , parent_channel , user , user_email , creation_date = None , last_active_sub_channel = None , user_to_remove = None , empty_contributor_list = 0):
     # Use Frappe's timezone-consistent clock for both the thread and the bot's
@@ -796,29 +846,52 @@ def create_sub_channel(new_contributors , parent_channel , user , user_email , c
                     # no Frappe User/contact identity. Preserve their profile ID
                     # when a new contributor thread is created.
                     contributor_profile_id = getattr(user, "profile_id", None) or get_profile_id(getattr(user, "user", None))
+                    existing_profile_is_ai = bool(
+                        contributor_profile_id
+                        and cint(frappe.db.get_value(
+                            "ClefinCode Chat Profile", contributor_profile_id, "is_ai_bot"
+                        ))
+                    )
                     sub_channel_doc.append("members", {
                         "profile_id": contributor_profile_id,
-                        "user": getattr(user, "user", None),
+                        # AI Chat Profiles (Flow or provider-backed) are not
+                        # Frappe Users. Preserve their profile identity only.
+                        "user": None if existing_profile_is_ai else getattr(user, "user", None),
                         "platform": "Chat",
                         "active": 1,
                         "flow_added_by": getattr(user, "flow_added_by", None),
                         "flow_joined_at": getattr(user, "flow_joined_at", None),
                     })
 
-        flow_bot_contacts = set()
+        ai_bot_profile_ids = set()
         for contact in new_contributors:
             contact_email = (contact.get("email") or "").strip()
             profile_id = contact.get("profile_id") or get_profile_id(contact_email)
-            flow_fields = _flow_bot_membership_fields(profile_id, creation_date)
-            is_flow_bot = bool(flow_fields)
-            if is_flow_bot:
-                flow_bot_contacts.add(contact_email)
+            profile_is_ai_bot = bool(
+                profile_id
+                and cint(frappe.db.get_value(
+                    "ClefinCode Chat Profile", profile_id, "is_ai_bot"
+                ))
+            )
+            bot_kind = _get_ai_chat_profile_kind(profile_id) if profile_is_ai_bot else None
+            if profile_is_ai_bot and not bot_kind:
+                frappe.throw(
+                    "This AI assistant is not configured with an enabled Flow Agent "
+                    "or a valid AI Response profile."
+                )
+
+            flow_fields = (
+                _flow_bot_membership_fields(profile_id, creation_date)
+                if bot_kind == "flow" else {}
+            )
+            if profile_is_ai_bot:
+                ai_bot_profile_ids.add(profile_id)
 
             membership_values = {
                 "profile_id": profile_id,
-                # Flow bots are Chat Profiles, not Frappe Users. Do not use
-                # their synthetic contact identifier as a User recipient.
-                "user": None if is_flow_bot else contact_email,
+                # AI Chat Profiles are profile-only participants. Never store
+                # their profile ID in the Frappe User link field.
+                "user": None if profile_is_ai_bot else contact_email,
                 "platform": "Chat",
                 "active": 1,
                 **flow_fields,
@@ -834,6 +907,11 @@ def create_sub_channel(new_contributors , parent_channel , user , user_email , c
         # Without this update their `channel` points to an older thread.
         for contributor_row in parent_channel_doc.contributors or []:
             if cint(contributor_row.active):
+                contributor_profile_id = getattr(contributor_row, "profile_id", None)
+                if contributor_profile_id and cint(frappe.db.get_value(
+                    "ClefinCode Chat Profile", contributor_profile_id, "is_ai_bot"
+                )):
+                    contributor_row.user = None
                 contributor_row.channel = sub_channel_doc.name
         parent_channel_doc.save(ignore_permissions=True)
         sub_channel_doc.save(ignore_permissions=True)
@@ -870,16 +948,23 @@ def create_sub_channel(new_contributors , parent_channel , user , user_email , c
         notification_title3 = get_room_name(parent_channel, "Contributor")
         if not user_to_remove:
             for user in new_contributors:
-                if (user.get("email") or "").strip() in flow_bot_contacts:
+                user_profile_id = user.get("profile_id") or get_profile_id(user.get("email"))
+                if user_profile_id in ai_bot_profile_ids:
                     continue
-                sub_channel = get_last_closed_sub_channel_for_contributor(user["email"] , parent_channel)
+                recipient = (user.get("email") or "").strip()
+                if not recipient or not frappe.db.exists("User", recipient):
+                    continue
+                sub_channel = get_last_closed_sub_channel_for_contributor(recipient, parent_channel)
                 if sub_channel:
-                    results["send_date"] = convert_utc_to_user_timezone(creation_date, get_user_timezone(user["email"])["results"][0]["time_zone"])
-                    results["target_user"] = user["email"]
-                    # frappe.publish_realtime(event= "receive_message", message=results, user= user["email"])
-                    frappe.publish_realtime(event= sub_channel, message=results, user= user["email"])                    
-                    send_notification(user["email"] , results, "create_sub_channel", notification_title3)
-        
+                    timezone_result = get_user_timezone(recipient)
+                    timezone_name = (timezone_result.get("results") or [{}])[0].get("time_zone")
+                    if not timezone_name:
+                        continue
+                    results["send_date"] = convert_utc_to_user_timezone(creation_date, timezone_name)
+                    results["target_user"] = recipient
+                    # frappe.publish_realtime(event= "receive_message", message=results, user= recipient)
+                    frappe.publish_realtime(event=sub_channel, message=results, user=recipient)
+                    send_notification(recipient, results, "create_sub_channel", notification_title3)
         time.sleep(1.5)
         return {"results" : [{"channel" : sub_channel_doc.name}]}
 # ==========================================================================================
@@ -7645,22 +7730,21 @@ def get_users_for_mentions(room=None):
                      "allowed_in_mentions": True, "enabled": True},
         )
 
-    # Add AI Chat Profiles independently of User records. Keep the profile ID
-    # as the mention identity; never fabricate a Frappe User/email for a bot.
-    if flow_supported() and frappe.db.exists("DocType", "ClefinCode Chat Profile"):
+    # Add configured AI Chat Profiles independently of Frappe User records.
+    # Both Flow-backed bots and provider-backed AI Response bots are valid
+    # mention targets. Audio Transcription profiles are deliberately excluded.
+    if frappe.db.exists("DocType", "ClefinCode Chat Profile"):
         profiles = frappe.get_all(
             "ClefinCode Chat Profile",
-            filters={"is_ai_bot": 1},
-            fields=["name", "full_name", "flow_agent"],
+            filters={"is_ai_bot": 1, "is_deleted": 0},
+            fields=["name", "full_name", "flow_agent", "ai_agent_profile"],
             order_by="full_name asc",
         )
         for profile in profiles:
-            if not profile.get("flow_agent"):
+            bot_kind = _get_ai_chat_profile_kind(profile.name)
+            if not bot_kind:
                 continue
-            if not frappe.db.exists("Flow Agent", profile.flow_agent):
-                continue
-            if not frappe.db.get_value("Flow Agent", profile.flow_agent, "enabled"):
-                continue
+
             users.append({
                 "id": profile.name,
                 "name": profile.full_name or profile.name,
@@ -7669,6 +7753,7 @@ def get_users_for_mentions(room=None):
                 "is_chat_profile": 1,
                 "has_user": 0,
                 "email": None,
+                "agent_kind": bot_kind,
             })
 
     return users
@@ -7980,16 +8065,57 @@ def disable_contributors( parent_channel , last_active_sub_channel = None , user
     return {"results" : [{"channel" : parent_channel}]}
 
 #=======================================================================================================
-def share_doctype(doctype, docname, user = None, everyone = 0):
+def share_doctype(doctype, docname, user=None, everyone=0):
+    """Share a Chat record without triggering Frappe's automatic follow.
+
+    Frappe v14+ add_docshare() may call follow_document() when the recipient
+    has User.follow_shared_documents enabled. Chat Messages/Channels/Topics
+    are shared continuously and are not intended to appear in Follow lists;
+    following them also produces "Can't follow since changes are not tracked"
+    when their DocTypes do not track changes.
+
+    Preserve add_docshare()'s default permissions (read only) and its DocShare
+    document hooks, but create/update DocShare directly so this Chat-specific
+    operation does not change the recipient's global follow preferences.
+    """
     if user and not frappe.db.exists("User", user):
         return
-    
-    if int(frappe_version.split('.')[0]) > 13:
-        from frappe.share import add_docshare as docshare
-    else:
-        from frappe.share import add as docshare
 
-    docshare(doctype, docname, user, everyone = everyone, flags={"ignore_share_permission": True})
+    if int(frappe_version.split('.')[0]) > 13:
+        share_user = user or frappe.session.user
+        filters = {
+            "share_doctype": doctype,
+            "share_name": docname,
+            "user": share_user,
+            "everyone": cint(everyone),
+        }
+        share_name = frappe.db.get_value("DocShare", filters, "name")
+
+        if share_name:
+            share_doc = frappe.get_doc("DocShare", share_name)
+        else:
+            share_doc = frappe.get_doc({"doctype": "DocShare", **filters})
+
+        # Match frappe.share.add_docshare() defaults exactly.
+        share_doc.update({
+            "read": 1,
+            "write": 0,
+            "submit": 0,
+            "share": 0,
+        })
+        share_doc.flags.ignore_share_permission = True
+        share_doc.save(ignore_permissions=True)
+        return share_doc
+
+    # Frappe v13 and earlier: retain the legacy sharing API.
+    from frappe.share import add as docshare
+    return docshare(
+        doctype,
+        docname,
+        user,
+        everyone=everyone,
+        flags={"ignore_share_permission": True},
+    )
 #=======================================================================================================
 def get_room_name(room, room_type, sender_email = None):
     room_name = ""

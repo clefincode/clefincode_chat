@@ -29,6 +29,15 @@ from clefincode_chat.clefincode_chat.doctype.clefincode_ai_agent_profile.clefinc
     AUDIO_TRANSCRIPTION, LOCAL_PROVIDER, TRANSCRIPTION_API_PROVIDERS, agent_purpose,
 )
 DOCTYPE = "ClefinCode Chat Message"
+TRANSCRIPTION_NOT_CONFIGURED_MESSAGE = (
+    "Voice transcription is not configured for this chat. "
+    "Please ask a chat administrator to create an Audio Transcription Agent "
+    "Profile and assign it to this channel."
+)
+
+
+class TranscriptionConfigurationError(Exception):
+    """Expected setup problem; this must not surface as an HTTP 500."""
 
 
 def _transcription_enabled():
@@ -150,7 +159,7 @@ def _audio_duration(path):
     except (FileNotFoundError, subprocess.SubprocessError, ValueError) as exc:
         raise ValueError("ffprobe cannot read this recording; ensure FFmpeg is installed.") from exc
 def _get_transcription_profile(msg, *, required=True):
-    """Resolve the channel's transcription profile, with a safe site default.
+    """Resolve a valid Audio Transcription profile for this recording.
 
     Resolution order:
       1. Contributor sub-channel selection.
@@ -158,9 +167,8 @@ def _get_transcription_profile(msg, *, required=True):
       3. Default Audio Transcription profile.
       4. First available Audio Transcription profile.
 
-    When a fallback is selected, persist it on the parent channel (or the
-    message channel when there is no parent) so Channel Info shows the same
-    effective agent on subsequent recordings.
+    Missing or invalid administrator configuration is represented by a
+    dedicated exception, not a generic ValueError that becomes an HTTP 500.
     """
     channel_names = [name for name in (
         getattr(msg, "sub_channel", None), getattr(msg, "chat_channel", None)
@@ -171,16 +179,19 @@ def _get_transcription_profile(msg, *, required=True):
         )
         if not agent_name:
             continue
+        if not frappe.db.exists("ClefinCode AI Agent Profile", agent_name):
+            raise TranscriptionConfigurationError(
+                "The Audio Transcription Agent assigned to this chat no longer exists. "
+                "Please ask a chat administrator to select another profile."
+            )
         profile = frappe.get_doc("ClefinCode AI Agent Profile", agent_name)
         if agent_purpose(profile) != AUDIO_TRANSCRIPTION:
-            raise ValueError(
-                f"Channel '{channel_name}' must use an Audio Transcription agent."
+            raise TranscriptionConfigurationError(
+                "The profile assigned to this chat is not an Audio Transcription Agent. "
+                "Please ask a chat administrator to select a valid transcription profile."
             )
         return profile
 
-    # No channel-level selection: use the administrator-designated default,
-    # falling back deterministically to the first available transcription
-    # profile. Do not select AI Response profiles for speech recognition.
     candidates = frappe.get_all(
         "ClefinCode AI Agent Profile",
         filters={"agent_purpose": AUDIO_TRANSCRIPTION},
@@ -199,12 +210,27 @@ def _get_transcription_profile(msg, *, required=True):
         return profile
 
     if required:
-        raise ValueError(
-            "No Audio Transcription Agent is configured and no Audio Transcription "
-            "profile is available. Create an Audio Transcription profile first."
-        )
+        raise TranscriptionConfigurationError(TRANSCRIPTION_NOT_CONFIGURED_MESSAGE)
     return None
 
+
+def _transcription_profile_state(msg):
+    """Return safe, user-facing configuration state without leaking secrets."""
+    try:
+        profile = _get_transcription_profile(msg, required=False)
+        if profile:
+            return {
+                "configured": True,
+                "message": "",
+                "engine": f"{profile.get('provider') or 'Unknown'} / {profile.get('model') or 'Unknown'}",
+            }
+        return {
+            "configured": False,
+            "message": TRANSCRIPTION_NOT_CONFIGURED_MESSAGE,
+            "engine": "Not configured",
+        }
+    except TranscriptionConfigurationError as exc:
+        return {"configured": False, "message": str(exc), "engine": "Not configured"}
 
 def _legacy_local_runtime_options():
     """Read legacy settings solely for upgrades and older sites.
@@ -611,6 +637,10 @@ def queue_voice_clip_transcription(msg):
         profile = _get_transcription_profile(msg, required=False)
         if not profile:
             return
+    except TranscriptionConfigurationError:
+        # Missing/invalid setup is an administrator configuration state, not
+        # an application failure. The recording remains available to play.
+        return
     except Exception:
         frappe.log_error(frappe.get_traceback(), "Recording AI channel configuration failed")
         return
@@ -646,10 +676,18 @@ def process_voice_clip_transcription(message_name, force=False, language_overrid
             return
         if transcript_from_content(msg.content) and not cint(force):
             return
+        try:
+            profile = _get_transcription_profile(msg)
+        except TranscriptionConfigurationError as exc:
+            _update_message(
+                msg.name, audio_status="Not Processed", audio_error=str(exc)[:140]
+            )
+            frappe.db.commit()
+            return
+
         _update_message(msg.name, audio_status="Processing", audio_error="")
         frappe.db.commit()
         try:
-            profile = _get_transcription_profile(msg)
             source, _ = _recording_path(msg)
             transcription = _transcribe_audio(
                 source, profile, language_override=_recording_language_override(language_override)
@@ -718,9 +756,17 @@ def request_recording_transcription(message_name, force=0, language="auto"):
             frappe.throw("Only the sender or a chat administrator may reprocess this recording.", frappe.PermissionError)
         if msg.audio_status in ("Queued", "Processing"):
             return {"status": msg.audio_status, "message_name": msg.name}
-    # Verify the profile before queuing; do not leave users with a stuck job
-    # when no channel transcription agent has been assigned.
-    _get_transcription_profile(msg)
+    # Missing profile configuration is an expected setup state. Return a
+    # structured response so the UI can explain it without generating an HTTP 500.
+    try:
+        _get_transcription_profile(msg)
+    except TranscriptionConfigurationError as exc:
+        return {
+            "status": "Not Configured",
+            "code": "TRANSCRIPTION_NOT_CONFIGURED",
+            "message": str(exc),
+            "message_name": msg.name,
+        }
     _update_message(msg.name, audio_status="Queued", audio_error="")
     frappe.enqueue(
         "clefincode_chat.api.api_1_4_1.audio_features.process_voice_clip_transcription",
@@ -737,13 +783,7 @@ def _safe_json(value, fallback):
         return fallback
 def _public_transcription_engine(msg):
     """Display the selected provider/model without exposing credentials or URLs."""
-    try:
-        profile = _get_transcription_profile(msg, required=False)
-        if profile:
-            return f"{profile.get('provider') or 'Unknown'} / {profile.get('model') or 'Unknown'}"
-    except Exception:
-        pass
-    return "Not configured"
+    return _transcription_profile_state(msg)["engine"]
 
 
 @frappe.whitelist()
@@ -760,12 +800,20 @@ def get_recording_features(message_name):
     except Exception:
         # Transcription can still be displayed even if the file is no longer on disk.
         pass
+    profile_state = _transcription_profile_state(msg)
+    saved_transcript = transcript_from_message(msg)
+    status = (msg.audio_status if msg.audio_status in ("Queued", "Processing", "Failed")
+              else ("Completed" if saved_transcript else (msg.audio_status or "Not Processed")))
+    if not saved_transcript and not profile_state["configured"]:
+        status = "Not Configured"
+
     return {
         "message_name": msg.name,
         "chat_channel": msg.chat_channel,
-        "transcription_engine": _public_transcription_engine(msg),
-        "status": (msg.audio_status if msg.audio_status in ("Queued", "Processing", "Failed")
-                   else ("Completed" if transcript_from_message(msg) else (msg.audio_status or "Not Processed"))),
+        "transcription_engine": profile_state["engine"],
+        "transcription_configured": profile_state["configured"],
+        "configuration_message": profile_state["message"],
+        "status": status,
         "error": msg.audio_error or "",
         "language": msg.audio_language or "",
         "can_retranscribe": bool(
@@ -1099,6 +1147,12 @@ def get_channel_transcript_control(channel):
         "parent_channel": parent_channel,
         "inherited_transcription_agent": inherited,
         "available_transcription_agents": choices,
+        "has_transcription_agents": bool(choices),
+        "configuration_message": (
+            "No Audio Transcription Agent is configured. Create an Audio Transcription "
+            "profile in ClefinCode AI Agent Profile, then assign it to this channel."
+            if can_manage and not choices else ""
+        ),
     }
 
 
@@ -1376,6 +1430,7 @@ def get_recording_transcript_controls(message_names):
     )
     channel_flags = {}
     channel_manage = {}
+    profile_states = {}
     can_force_retry = bool(set(frappe.get_roles(user)) & {"Chat Administrator", "System Manager"})
     result = []
     for msg in rows:
@@ -1394,6 +1449,12 @@ def get_recording_transcript_controls(message_names):
         saved_transcript = transcript_from_content(msg.content)
         status = (msg.audio_status if msg.audio_status in ("Queued", "Processing", "Failed")
                   else ("Completed" if saved_transcript else (msg.audio_status or "Not Processed")))
+        profile_key = (msg.chat_channel, msg.sub_channel or "")
+        if profile_key not in profile_states:
+            profile_states[profile_key] = _transcription_profile_state(msg)
+        profile_state = profile_states[profile_key]
+        if not saved_transcript and not profile_state["configured"]:
+            status = "Not Configured"
         result.append({
             "message_name": msg.name,
             "chat_channel": msg.chat_channel,
@@ -1406,6 +1467,8 @@ def get_recording_transcript_controls(message_names):
                 channel_manage[channel] for channel in channel_names)),
             "can_retranscribe": bool(user == (msg.sender_email or "") or can_force_retry),
             "status": status,
+            "transcription_configured": profile_state["configured"],
+            "configuration_message": profile_state["message"],
             "transcript": saved_transcript if effective_show else "",
         })
     return {"results": result}

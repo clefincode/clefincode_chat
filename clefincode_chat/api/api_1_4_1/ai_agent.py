@@ -1113,10 +1113,34 @@ def call_flow_agent(
                         )
                     if not isinstance(question, str):
                         continue
-                    # Flow already validates its native replies. Preserve their
-                    # exact wording instead of shortening or rewriting the text.
-                    question = question.strip()
-                    if question and question not in seen:
+
+                    # Flow reply payloads can accidentally expose internal Frappe
+                    # metadata, for example: "A custom app (is_standard: 0)".
+                    # Keep the human-readable choice and remove that annotation.
+                    question = " ".join(question.split()).strip()
+                    question = re.sub(
+                        r"\s*\(\s*is_standard\s*:\s*[^)]*\)",
+                        "",
+                        question,
+                        flags=re.IGNORECASE,
+                    ).strip()
+                    question = re.sub(
+                        r"\s*[,;]?\s*is_standard\s*:\s*(?:0|1|true|false)\b",
+                        "",
+                        question,
+                        flags=re.IGNORECASE,
+                    ).strip()
+
+                    # Do not show a suggestion that is only an internal field
+                    # annotation or still contains raw implementation metadata.
+                    if not question or re.search(
+                        r"\b(?:is_standard|doctype|fieldname|parentfield)\s*:",
+                        question,
+                        flags=re.IGNORECASE,
+                    ):
+                        continue
+
+                    if question not in seen:
                         seen.add(question)
                         cleaned.append(question)
                     if len(cleaned) >= 4:
