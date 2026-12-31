@@ -3341,6 +3341,85 @@ async fetch_single_message(messageName) {
   }
 }
 
+
+  openGoogleMeetDialog() {
+    if (this._googleMeetDialogOpen) return;
+
+    this._googleMeetDialogOpen = true;
+
+    const d = new frappe.ui.Dialog({
+      title: __("Start Google Meet"),
+      fields: [
+        {
+          label: __("Meeting subject"),
+          fieldname: "subject",
+          fieldtype: "Data",
+          reqd: 1,
+          default: __("Chat Meeting")
+        },
+        {
+          label: __("Duration"),
+          fieldname: "duration",
+          fieldtype: "Select",
+          options: "15\n30\n45\n60\n90\n120",
+          default: "30",
+          reqd: 1
+        }
+      ],
+      primary_action_label: __("Create Meeting"),
+      primary_action: async (values) => {
+        const btn = d.get_primary_btn();
+        btn.prop("disabled", true);
+
+        try {
+          const room = this.profile.room_type === "Contributor"
+            ? this.profile.parent_channel
+            : this.profile.room;
+
+          const response = await frappe.call({
+            method: "clefincode_chat.api.google_meet.create_meeting",
+            args: {
+              room,
+              subject: values.subject,
+              duration: values.duration
+            },
+            freeze: true,
+            freeze_message: __("Creating Google Meet...")
+          });
+
+          const meeting = response.message;
+
+          if (!meeting || !meeting.meet_link) {
+            throw new Error(__("Google Meet URL was not returned."));
+          }
+
+          d.hide();
+
+          frappe.show_alert({
+            message: __("Meeting created and shared."),
+            indicator: "green"
+          });
+
+          window.open(meeting.meet_link, "_blank", "noopener,noreferrer");
+
+        } catch (e) {
+          frappe.msgprint({
+            title: __("Google Meet Error"),
+            message: e.message || __("Meeting creation failed."),
+            indicator: "red"
+          });
+          btn.prop("disabled", false);
+        }
+      }
+    });
+
+    d.$wrapper.on("hidden.bs.modal", () => {
+      this._googleMeetDialogOpen = false;
+    });
+
+    d.show();
+  }
+
   async setup_header() {
     let header_title;
     let header_full_name;
@@ -3404,10 +3483,20 @@ async fetch_single_message(messageName) {
             </div>
             
             ${icon_html}
-    
 
             ${
-                this.profile.is_admin === true && this.profile.room_type !== "Topic"
+                ["Direct", "Group"].includes(this.profile.room_type) &&
+                this.profile.user !== "Guest" &&
+                !isDeletedDirect
+                    ? `<button type="button" class="btn btn-default btn-sm cc-google-meet-btn"
+                         title="${__("Start Google Meet")}"
+                         style="border:0;background:transparent;padding:5px 8px;">
+                         ${frappe.utils.icon("video", "md")}
+                       </button>`
+                    : ``
+            }
+
+            ${this.profile.is_admin === true && this.profile.room_type !== "Topic"
                     ? `<span class='collapse-chat-window'>${frappe.utils.icon("collapse", "md")}</span>`
                     : ``
             }
@@ -3445,6 +3534,11 @@ async fetch_single_message(messageName) {
 
 
     this.$chat_space.append(header_html);
+
+    this.$chat_space.find(".cc-google-meet-btn").on("click", () => {
+        this.openGoogleMeetDialog();
+    });
+
     await this.setupOpenFlowButton();
 
     this.applyTopicHeaderBorderColor?.();
