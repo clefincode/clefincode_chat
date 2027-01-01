@@ -155,8 +155,9 @@ frappe.ErpnextChat = class {
 
       if (this.res.channel) {
         const calculate_unread_messages_guest =
-          await calculate_unread_messages_forGuest(this.res.channel);
+          await calculate_unread_messages_forGuest(this.res.channel, token);
 
+        this.guestUnreadCount = Number(calculate_unread_messages_guest.unread_messages || 0);
         if (calculate_unread_messages_guest.unread_messages > 0) {
           $("#chat-notification-count").text(
             calculate_unread_messages_guest.unread_messages
@@ -506,6 +507,7 @@ frappe.ErpnextChat = class {
     }
 
     if (!this.res.is_admin && this.res.channel && this.res.user === "Guest") {
+      this.guestUnreadCount = 0;
       frappe.call({
         method:
           "clefincode_chat.api.api_1_2_1.api.mark_messsages_as_read_for_guest",
@@ -545,6 +547,7 @@ frappe.ErpnextChat = class {
     this.$chat_element.fadeOut(300);
 
     if (!this.res.is_admin && this.res.channel && this.res.user === "Guest") {
+      this.guestUnreadCount = 0;
       frappe.call({
         method:
           "clefincode_chat.api.api_1_2_1.api.mark_messsages_as_read_for_guest",
@@ -726,11 +729,8 @@ frappe.ErpnextChat = class {
         });
       }
 
-      if (
-        me.chatbot_space &&
-        typeof me.chatbot_space.re_subscribe === "function"
-      ) {
-        me.chatbot_space.re_subscribe();
+      if (me.res?.user === "Guest" && me.chatbot_space?.profile?.token && me.chatbot_space?.profile?.room) {
+        me.chatbot_space.refreshPortalMessages().catch(() => {});
       }
     };
 
@@ -801,11 +801,8 @@ frappe.ErpnextChat = class {
     const restoreGuestSubscriptions = () => {
       console.log("[ClefinCode Chat Mobile] socket connected/reconnected");
 
-      if (
-        me.chatbot_space &&
-        typeof me.chatbot_space.re_subscribe === "function"
-      ) {
-        me.chatbot_space.re_subscribe();
+      if (me.res?.user === "Guest" && me.chatbot_space?.profile?.token && me.chatbot_space?.profile?.room) {
+        me.chatbot_space.refreshPortalMessages().catch(() => {});
       }
     };
 
@@ -827,47 +824,32 @@ frappe.ErpnextChat = class {
       var obj = [{ key: "receive_message", data: [JSON.stringify(res)] }];
     });
 
+    // Shared Guest socket notifications are hints, never evidence of a message
+    // for this visitor. Only notify after the visitor's authorized unread check.
     frappe.realtime.on("guest_unread_update", async () => {
-      if (!this.is_open) {
-        const audio = new Audio(
-          "/assets/clefincode_chat/sounds/new-chat-notification.mp3"
-        );
-
-        audio.play().catch((error) => {
-          console.error("Error playing sound:", error);
-        });
-
+      if (this.is_open || this.res.user !== "Guest" || this.guestUnreadCheckRunning) return;
+      const token = localStorage.getItem("guest_token") || "";
+      if (!token) return;
+      this.guestUnreadCheckRunning = true;
+      try {
+        if (!this.res.channel) this.res = await get_settings(token);
+        if (!this.res.channel) return;
+        const result = await calculate_unread_messages_forGuest(this.res.channel, token);
+        const count = Number(result.unread_messages || 0);
+        const previous = Number(this.guestUnreadCount || 0);
+        this.guestUnreadCount = count;
         if ($("#chat-notification-count").length === 0) {
-          $(".chat-bubble").append(
-            '<span class="badge" id="chat-notification-count"></span>'
-          );
+          $(".chat-bubble").append('<span class="badge" id="chat-notification-count"></span>');
         }
-
-        if (this.res.user === "Guest") {
-          try {
-            if (!this.res.channel) {
-              const token = localStorage.getItem("guest_token") || "";
-              const res = await get_settings(token);
-              this.res = res;
-            }
-
-            if (this.res.channel) {
-              const result = await calculate_unread_messages_forGuest(
-                this.res.channel
-              );
-
-              $("#chat-notification-count").text(
-                result.unread_messages || ""
-              );
-            } else {
-              console.warn(
-                "No channel found for guest after re-fetching settings."
-              );
-            }
-          } catch (error) {
-            console.error("Error calculating guest unread messages:", error);
-          }
+        $("#chat-notification-count").text(count || "");
+        if (count > previous) {
+          const audio = new Audio("/assets/clefincode_chat/sounds/new-chat-notification.mp3");
+          audio.play().catch(() => {});
         }
+      } catch {
+        // An expired/changed guest credential must not display another room.
+      } finally {
+        this.guestUnreadCheckRunning = false;
       }
     });
   }
@@ -878,7 +860,7 @@ window.CCChatContactList = ChatContactList;
 
 async function get_settings(token) {
   const res = await frappe.call({
-    type: "GET",
+    type: "POST",
     method: "clefincode_chat.api.api_1_3_4.api.get_settings",
     args: {
       token: token,
@@ -900,14 +882,14 @@ async function calculate_unread_messages(user) {
   return await res.message;
 }
 
-async function calculate_unread_messages_forGuest(channel) {
+async function calculate_unread_messages_forGuest(channel, token) {
   const res = await frappe.call({
-    type: "GET",
+    type: "POST",
     method:
       "clefincode_chat.api.api_1_2_1.api.calculate_unread_messages_for_guest",
     args: {
       channel: channel,
-      token: localStorage.getItem("guest_token") || "",
+      token: token,
     },
   });
 

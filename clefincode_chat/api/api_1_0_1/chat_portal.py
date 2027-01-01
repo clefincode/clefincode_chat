@@ -1,10 +1,15 @@
 import frappe
+from html import escape
+from frappe.utils.html_utils import sanitize_html
+from clefincode_chat.api.portal_security import deny, require_guest_room, require_guest_message, respondent, require_website_identity, publish_guest_change, publish_guest_hint
 import datetime
 from clefincode_chat.utils.utils import choose_user_to_respond
 from clefincode_chat.api.api_1_2_1.api import get_profile_id , convert_utc_to_user_timezone , get_user_timezone , send_notification, share_doctype, get_contact_full_name
 
 @frappe.whitelist(allow_guest = True)
 def create_guest_profile_and_channel(content , sender , sender_email , creation_date):    
+    if frappe.session.user != "Guest" or not frappe.db.get_single_value("ClefinCode Chat Settings", "enable_portal_support"):
+        deny()
     creation_date = datetime.datetime.utcnow()
     profile = frappe.get_doc({
         "doctype": "ClefinCode Chat Profile",
@@ -22,7 +27,7 @@ def create_guest_profile_and_channel(content , sender , sender_email , creation_
         "is_parent" : 1,
         "creation_date": creation_date,
         "modified_date": creation_date,
-        "last_message" : content,
+        "last_message" : escape(str(content or "")),
         "members" : [
             {'doctype': 'ClefinCode Chat Channel User', 
              'profile_id': get_profile_id(respondent_user) , 
@@ -38,12 +43,16 @@ def create_guest_profile_and_channel(content , sender , sender_email , creation_
 
     frappe.db.set_single_value("ClefinCode Chat Settings", "last_user", respondent_user) 
 
-    send(content , new_channel.name , sender , sender_email , creation_date , respondent_user) 
+    send(content, new_channel.name, sender, sender_email, creation_date, respondent_user, token=profile.token)
 
     return {"results" : [{"room" : new_channel.name , "token" : profile.token , "respondent_user" : respondent_user}] }
 # ==========================================================================================
 @frappe.whitelist(allow_guest=True)
-def send(content , room , sender , sender_email , send_date , respondent_user):    
+def send(content , room , sender , sender_email , send_date , respondent_user=None, token=None):
+    channel_doc = require_guest_room(room, token)
+    respondent_user = respondent(channel_doc)
+    sender = sender_email = "Guest"
+    content = escape(str(content or ""))
     send_date = datetime.datetime.utcnow()
     new_message = frappe.get_doc({
         "doctype": "ClefinCode Chat Message",
@@ -78,6 +87,7 @@ def send(content , room , sender , sender_email , send_date , respondent_user):
     channel_doc.save(ignore_permissions = True)
     frappe.db.commit()  
 
+    publish_guest_hint(room)
     frappe.publish_realtime(event= room , message=results, user = respondent_user)
     frappe.publish_realtime(event= "new_chat_notification", message= results, user = respondent_user)
     frappe.publish_realtime(event= "update_room", message= results, user = respondent_user)
@@ -86,25 +96,29 @@ def send(content , room , sender , sender_email , send_date , respondent_user):
     
 # ==========================================================================================
 @frappe.whitelist(allow_guest=True)
-def get_messages(room):    
-    results = frappe.db.sql(f"""
+def get_messages(room, token=None):
+    channel = require_guest_room(room, token)
+    respondent_user = respondent(channel)
+    results = frappe.db.sql("""
     SELECT content , send_date , sender_email , sender 
     FROM `tabClefinCode Chat Message`
-    WHERE chat_channel = '{room}'
+    WHERE chat_channel = %s
+      AND (only_receive_by IS NULL OR only_receive_by = '' OR only_receive_by = 'Guest')
 
-    ORDER BY send_date ASC""" , as_dict = True)
+    ORDER BY send_date ASC""", (room,), as_dict=True)
 
     for message in results:
-        message.send_date = convert_utc_to_user_timezone(message.send_date, get_user_timezone(get_respondent_user(room))["results"][0]["time_zone"])
+        message.send_date = convert_utc_to_user_timezone(message.send_date, get_user_timezone(respondent_user)["results"][0]["time_zone"])
 
     return results
 # ==========================================================================================
 @frappe.whitelist(allow_guest=True)
-def get_respondent_user(room): 
-    return frappe.get_doc("ClefinCode Chat Channel" , room).members[0].user
+def get_respondent_user(room, token=None):
+    return respondent(require_guest_room(room, token))
 # ==========================================================================================
 @frappe.whitelist()
 def create_website_support_group(website_user_email, content):
+    require_website_identity(website_user_email)
     respondent_user = choose_user_to_respond("ClefinCode Chat Settings")
     creation_date = datetime.datetime.utcnow()
     new_channel = frappe.get_doc({
@@ -133,11 +147,12 @@ def create_website_support_group(website_user_email, content):
 # ==========================================================================================
 @frappe.whitelist()
 def check_if_website_user_has_support_channel(website_user_email):
-    support_channel = frappe.db.sql(f"""
+    require_website_identity(website_user_email)
+    support_channel = frappe.db.sql("""
     SELECT channel.name
     FROM `tabClefinCode Chat Channel` AS channel INNER JOIN `tabClefinCode Chat Channel User` user
-        ON channel.name = user.parent AND user.user = '{website_user_email}' AND channel.is_website_support_group = 1    
-    """ , as_dict = True)
+        ON channel.name = user.parent AND user.user = %s AND channel.is_website_support_group = 1
+    """, (website_user_email,), as_dict=True)
     
     if support_channel: return support_channel[0].name
 # ==========================================================================================

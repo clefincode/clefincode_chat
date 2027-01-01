@@ -474,7 +474,7 @@ $menu.on("click", ".emoji-item", async (e) => {
 async saveReaction(messageName, emoji) {
   return frappe.call({
     method: "clefincode_chat.api.api_1_3_4.chat_portal.add_or_update_reaction",
-    args: { message_name: messageName, emoji }
+    args: { message_name: messageName, emoji, token: this.profile.token }
   });
 }
 async getReactions(messageName) {
@@ -834,9 +834,9 @@ async makeReplySnippet(replyMsgName, maxLen = 80) {
       this.$chatbot_container.append(init_message);
     } else {
       this.profile.respondent_user = await get_respondent_user(
-        this.profile.room
+        this.profile.room, this.profile.token
       );
-      const res = await get_messages(this.profile.room);
+      const res = await get_messages(this.profile.room, this.profile.token);
       await this.setup_messages(res);
     }
   }
@@ -907,7 +907,8 @@ async makeReplySnippet(replyMsgName, maxLen = 80) {
         method: "clefincode_chat.api.api_1_3_4.chat_portal.edit_guest_chat_message", //
         args: {
           message_name: messageName,
-          new_content: formattedContent
+          new_content: formattedContent,
+          token: me.profile.token
         }
       });
 
@@ -1125,6 +1126,7 @@ me.$chatbot_container.on("click.portal", ".delete-btn", async function (e) {
         method: "clefincode_chat.api.api_1_3_4.chat_portal.delete_guest_chat_message",
         args: {
       message_name: messageName,
+      token: me.profile.token,
    
           },
        
@@ -1161,42 +1163,31 @@ me.$chatbot_space.on("click.portal", ".search-clear", () => {
  setup_socket() {
   const me = this;
  
+  if (!me.profile.room || !me.profile.token || me.portalSocketRoom === me.profile.room) return;
+  me.portalSocketRoom = me.profile.room;
   frappe.realtime.on(me.profile.room, function (res) {
-    if (res.realtime_type == "send_message") {
-      me.receive_message(res, get_t(res.send_date));
-      return;
-    }
-
-    else if(res.realtime_type == "reactions_message") {      
-      const messageName = res.message_name;
-      if (!messageName) return;
-
-      
-      me.renderReactions(messageName, {
-        data: { reactions: res.reactions || [], emoji_counts: res.emoji_counts || {} }
-      });
-
-     
-      const reactions_json = JSON.stringify([{
-        reactions: res.reactions || [],
-        emoji_summary: {
-          total_emojis: Object.values(res.emoji_counts || {}).reduce((a,b)=>a+(b||0), 0),
-          emoji_details: res.emoji_counts || {}
-        }
-      }]);
-
-      const cached = me.messageCache.get(messageName) || {};
-      cached.reactions_json = reactions_json;
-      me.messageCache.set(messageName, cached);
-
-      const $msg = me.$chatbot_container.find(`#msg-${messageName}`);
-      if ($msg.length) $msg.attr("data-reactions", reactions_json);
-    }    else if (res.realtime_type === "edit_message") {
-  
-  me.handlePortalMessageEdit(res);
-}
+    if (res.realtime_type !== "portal_refresh") return;
+    me.refreshPortalMessages().catch(() => {});
   });
 }
+
+  async refreshPortalMessages() {
+    this.portalRefreshPending = true;
+    if (this.portalRefreshing) return;
+    this.portalRefreshing = true;
+    try {
+      while (this.portalRefreshPending) {
+        this.portalRefreshPending = false;
+        const messages = await get_messages(this.profile.room, this.profile.token);
+        this.messageCache.clear();
+        this.pendingReplies = [];
+        await this.setup_messages(messages);
+        scroll_to_bottom(this.$chatbot_container);
+      }
+    } finally {
+      this.portalRefreshing = false;
+    }
+  }
 
   render() {
     this.$wrapper.append(this.$chatbot_space);
@@ -1655,20 +1646,7 @@ const textLabel = previewText
   this.setup_socket();
 
 
-  get_messages(this.profile.room).then((msgs) => {
-    const last = Array.isArray(msgs) && msgs.length ? msgs[msgs.length - 1] : null;
-    if (last?.message_name) {
-      this.renameRenderedMessage(tempName, last.message_name);
-
-   
-      const cached = this.messageCache.get(last.message_name) || {};
-      cached.content = last.content || cached.content;
-      cached.is_edited = last.is_edited || 0;
-      cached.is_deleted = last.is_deleted || 0;
-      this.messageCache.set(last.message_name, cached);
-      
-    }
-  }).catch(() => {});
+  await this.refreshPortalMessages();
 
   return;
 } else {
@@ -1677,6 +1655,7 @@ const textLabel = previewText
       const guest_message_info = {
         content: content,  // && content.length == 1 ? content.prop("outerHTML") : content,
         room: this.profile.room,
+        token: this.profile.token,
         sender: this.profile.user,
         sender_email: this.profile.user_email,
         send_date: get_current_datetime(),
@@ -1686,6 +1665,7 @@ const textLabel = previewText
       
       this.$chatbot_action.find(".type-message").val("");    
       res=await send_message(guest_message_info);
+      await this.refreshPortalMessages();
 
       this.reply_to_message_name = null;
       this.$chatbot_space.find(".reply-preview-host").remove();
@@ -1716,13 +1696,14 @@ async function create_guest_profile_and_channel(
 }
 
 async function send_message(params) {
-  const { content, room, sender, sender_email, send_date, respondent_user,reply_to_message_name } =
+  const { content, room, sender, sender_email, send_date, respondent_user,reply_to_message_name, token } =
     params;
   const res = await frappe.call({
     method: "clefincode_chat.api.api_1_3_4.chat_portal.send",
     args: {
       content: content,
       room: room,
+      token: token,
       sender: sender,
       sender_email: sender_email,
       send_date: send_date,
@@ -1733,21 +1714,23 @@ async function send_message(params) {
   return await res.message;
 }
 
-async function get_messages(room) {
+async function get_messages(room, token) {
   const res = await frappe.call({
     method: "clefincode_chat.api.api_1_3_4.chat_portal.get_messages",
     args: {
       room: room,
+      token: token,
     },
   });
   return await res.message;
 }
 
-async function get_respondent_user(room) {
+async function get_respondent_user(room, token) {
   const res = await frappe.call({
     method: "clefincode_chat.api.api_1_3_4.chat_portal.get_respondent_user",
     args: {
       room: room,
+      token: token,
     },
   });
   return await res.message;

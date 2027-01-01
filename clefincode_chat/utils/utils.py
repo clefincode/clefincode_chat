@@ -1,5 +1,5 @@
 import frappe
-from frappe.utils import now_datetime
+from frappe.utils import now_datetime, escape_html
 from datetime import timedelta
 import requests
 from requests.auth import HTTPBasicAuth
@@ -256,4 +256,49 @@ def save_original_filename(doc, method):
     if hasattr(frappe.local, "uploaded_filename") and frappe.local.uploaded_filename:
         doc.custom_original_name_ = frappe.local.uploaded_filename
 
-    
+
+# ==========================================================================================
+# Meta error code 10 with one of these subcodes means "outside of the allowed (24 hour) messaging window"
+META_OUTSIDE_WINDOW_SUBCODES = (2018278, 2534022)
+def get_meta_send_error_content(response):
+    """Return the chat note shown when Instagram or Messenger refuses to send a message.
+
+    Args:
+        response: the failed requests response from the Meta send API.
+
+    The 24 hour text is shown only when Meta reports the closed messaging window.
+    Any other failure shows the error text that Meta returned."""
+    try:
+        error = response.json().get("error") or {}
+    except (ValueError, AttributeError):
+        error = {}
+    if not isinstance(error, dict):
+        error = {}
+    if error.get("code") == 10 and error.get("error_subcode") in META_OUTSIDE_WINDOW_SUBCODES:
+        text = "You can no longer send a message to this receiver because 24 hours have passed since their last message. Please wait for the receiver to send you a new message to reopen the conversation window."
+    else:
+        reason = error.get("message") or response.reason or "HTTP %s" % response.status_code
+        text = "The message could not be sent: " + escape_html(str(reason))
+    return f'<div class="handle-error-whatsapp" data-template="handle_error_whatsapp"><p style="color:#0089FF">{text}</p></div>'
+
+
+def build_meta_body_parameters(body, params):
+    """Resolve numbered notification variables in Meta's positional order."""
+    import json
+    import re
+    from bs4 import BeautifulSoup
+
+    numbers = sorted({int(n) for n in re.findall(r"{{\s*(\d+)\s*}}", BeautifulSoup(body or "", "html.parser").get_text())})
+    if isinstance(params, str):
+        params = json.loads(params)
+    if isinstance(params, dict):
+        values = [params.get(str(n), params.get(n)) for n in numbers]
+    elif isinstance(params, (list, tuple)):
+        values = list(params)
+    elif params is None:
+        values = []
+    else:
+        frappe.throw("WhatsApp template values must be a mapping or list.")
+    if len(values) != len(numbers) or any(value is None for value in values):
+        frappe.throw("WhatsApp template needs a value for each body placeholder.")
+    return [{"type": "text", "text": str(value)} for value in values]

@@ -2,6 +2,7 @@
 # For license information, please see license.txt
 
 import frappe
+import secrets
 from frappe.model.document import Document
 from frappe.model.naming import make_autoname
 
@@ -27,7 +28,9 @@ class ClefinCodeChatProfile(Document):
         if self.get("is_deleted"):
             return
 
-        if self.is_guest == 1 or self.is_support == 1:
+        if self.is_guest == 1 and not self.token:
+            self.token = secrets.token_urlsafe(32)
+        elif self.is_support == 1:
             self.token = frappe.generate_hash()
 
         if getattr(frappe.flags, "skip_migrate_fcm_devices_contact_sync", False):

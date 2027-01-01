@@ -4573,7 +4573,8 @@ this.$chat_space.on("click", ".message-reactions", async function (e) {
 // });
 
 // ================= Plus Menu & Topic Select Events =================
-me.$chat_space.on("click", ".chat-plus-attach", function (e) {
+me.$chat_space.off("click.chat_attach", ".chat-plus-attach");
+me.$chat_space.on("click.chat_attach", ".chat-plus-attach", function (e) {
   e.preventDefault();
   e.stopPropagation();
   me.closePlusMenu();
@@ -4811,8 +4812,6 @@ $(document).on("click.topicSelectClose", function (e) {
       form_data.append('file', file.file_obj, file.name);
       form_data.append('is_private', +false);
 
-      form_data.append('doctype', 'ClefinCode Chat Message');
-      form_data.append('docname', this.profile.room);
       form_data.append('optimize', +true);
       xhr.send(form_data);
     });

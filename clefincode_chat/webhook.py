@@ -14,7 +14,7 @@ import mimetypes
 from mimetypes import guess_type
 from frappe.utils import random_string
 from clefincode_chat.utils.utils import choose_user_to_respond, get_access_token, get_confirm_msg_template, get_msg_template_content, check_template_status, get_access_token_instagram, get_access_token_messenger , get_auth_token_twillio
-from clefincode_chat.api.api_1_3_4.api import create_group, get_profile_id, send, get_profile_full_name, create_channel, get_whatsapp_channel,get_instagram_channel,get_messenger_channel, send_message_confirm_template, process_whatsapp_message, process_instagram_message,process_messenger_message, get_social_config_for_user, remove_group_member, get_last_active_sub_channel,get_telegram_channel
+from clefincode_chat.api.api_1_3_4.api import create_group, get_profile_id, _send_internal as send, get_profile_full_name, create_channel, get_whatsapp_channel,get_instagram_channel,get_messenger_channel, send_message_confirm_template, process_whatsapp_message, process_instagram_message,process_messenger_message, get_social_config_for_user, remove_group_member, get_last_active_sub_channel,get_telegram_channel
 import urllib.parse
 from frappe.utils.password import get_decrypted_password
 from requests.auth import HTTPBasicAuth
@@ -32,6 +32,9 @@ def handle():
         log_webhook(form_dict)        
 
         messages = extract_messages(form_dict)
+        if not messages:
+            return
+
         reply_to_message_name=None
         context=messages[0].get("context")
         if context:
@@ -43,9 +46,6 @@ def handle():
                 "name"
             )
 
-        if not messages:
-            return
-        
         error = messages[0].get("errors")
         if error and error[0].get("message") == "Re-engagement message":
             receiver_number = get_receiver_number(form_dict)
@@ -80,6 +80,10 @@ def handle():
             send_message_confirm_template(receiver_number, sender_number, channel, message_template)
             return
         
+        # delivery status updates carry no sender: nothing to store
+        if "from" not in messages[0]:
+            return
+
         message_type = messages[0]["type"] if "type" in messages[0] else None
         media_url , mime_type, file_url = None , None, None           
         
@@ -256,7 +260,7 @@ def build_recipients_list(chat_profile, whatsapp_profile_doc, sender_number):
 
     responder_user = choose_user_to_respond("ClefinCode WhatsApp Profile", whatsapp_profile_doc.name)
     if not responder_user:
-        return
+        frappe.throw("No responder available to create the support channel")
     
     recipients_list.append(build_whatsapp_recipient_gateway(chat_profile, whatsapp_profile_doc, sender_number))        
 
@@ -471,14 +475,14 @@ def get_pending_messages(channel , pending_messages, sender_number):
     return messages
 
 def resend_pending_messages(chat_channel, pending_messages_list, platform_gateway, sender_number):
-    attachment = None
     channel_doc = frappe.get_doc("ClefinCode Chat Channel" , chat_channel)
     for messsage in pending_messages_list:
+        attachment = None
         message_doc = frappe.get_doc("ClefinCode Chat Message" , messsage.name)
         if message_doc.file_id:
             attachment = frappe.db.get_value("File" , message_doc.file_id, "file_url")
 
-        process_whatsapp_message(platform_gateway, sender_number, message_doc.sender_email, channel_doc, channel_doc.last_responder_user, message_doc, message_doc.file_type, attachment, message_doc.content, message_doc.is_voice_clip, message_doc.is_screenshot)
+        process_whatsapp_message(platform_gateway, sender_number, message_doc.sender_email, channel_doc, channel_doc.last_responder_user, message_doc, message_doc.file_type, attachment, message_doc.content, message_doc.is_voice_clip, message_doc.is_screenshot, {})
 
 def get_last_message_sent(channel):
     results = frappe.db.sql(f"""
@@ -747,7 +751,7 @@ def build_instagram_recipients_list(chat_profile, instagram_profile_doc, sender_
 
     responder_user = choose_user_to_respond("ClefinCode Instagram Profile", instagram_profile_doc.name)
     if not responder_user:
-        return
+        frappe.throw("No responder available to create the support channel")
     
     recipients_list.append(build_instagram_recipient_gateway(chat_profile, instagram_profile_doc, sender_id))        
 
@@ -856,9 +860,9 @@ def create_instagram_contact(sender_id, sender_profile_name):
         frappe.log_error(title="Instagram Contact Creation Failed", message=str(e))
 # ==========================================================================================
 def resend_instagram_pending_messages(chat_channel, pending_messages_list, platform_gateway, sender_id):
-    attachment = None
     channel_doc = frappe.get_doc("ClefinCode Chat Channel" , chat_channel)
     for messsage in pending_messages_list:
+        attachment = None
         message_doc = frappe.get_doc("ClefinCode Chat Message" , messsage.name)
         if message_doc.file_id:
             attachment = frappe.db.get_value("File" , message_doc.file_id, "file_url")
@@ -1105,7 +1109,7 @@ def build_messenger_recipients_list(chat_profile, messenger_profile_doc, sender_
 
     responder_user = choose_user_to_respond("ClefinCode Facebook Messenger Profile", messenger_profile_doc.name)
     if not responder_user:
-        return
+        frappe.throw("No responder available to create the support channel")
     
     recipients_list.append(build_messenger_recipient_gateway(chat_profile, messenger_profile_doc, sender_id))        
 
@@ -1212,9 +1216,9 @@ def create_messenger_contact(sender_id, sender_profile_name):
         frappe.log_error(title="Messenger Contact Creation Failed", message=str(e))
 # ==========================================================================================
 def resend_messenger_pending_messages(chat_channel, pending_messages_list, platform_gateway, sender_id):
-    attachment = None
     channel_doc = frappe.get_doc("ClefinCode Chat Channel" , chat_channel)
     for messsage in pending_messages_list:
+        attachment = None
         message_doc = frappe.get_doc("ClefinCode Chat Message" , messsage.name)
         if message_doc.file_id:
             attachment = frappe.db.get_value("File" , message_doc.file_id, "file_url")
@@ -1468,7 +1472,7 @@ def build_telegram_recipients_list(chat_profile, telegram_profile_doc, sender_id
 
     responder_user = choose_user_to_respond("ClefinCode Telegram Profile", telegram_profile_doc.name)
     if not responder_user:
-        return
+        frappe.throw("No responder available to create the support channel")
     
     recipients_list.append(build_telegram_recipient_gateway(chat_profile, telegram_profile_doc, sender_id))        
 
@@ -1559,7 +1563,7 @@ def create_telegram_direct_channel(chat_profile, receiver_user_email, telegram_p
         file_name = document["file_name"]  
         message_type = "document"
     
-    file_url = download_telegram_media(integration_doc.name,file_id , mime_type , message_type, file_name) 
+    file_url = download_telegram_media(telegram_profile_doc.telegram_profile_id,file_id , mime_type , message_type, file_name)
     content = handle_attachment(file_url[0], file_name, message_type)
     
     return create_channel(

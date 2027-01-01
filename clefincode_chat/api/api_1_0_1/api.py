@@ -1,4 +1,6 @@
+from clefincode_chat.api.portal_security import guest_channel_for_token, require_guest_room
 import frappe
+from clefincode_chat.api.read_access import (require_self, require_member, limit_room_read, limit_media_read, require_send_access, require_upload_access, require_message_access)
 import datetime
 import json
 import mimetypes
@@ -132,6 +134,7 @@ def get_user_theme_mode(email):
 #############################################################################################
 @frappe.whitelist()
 def set_registration_token(user_email, registration_token):
+    require_self(user_email)
     try:
         user_profile = get_profile_id(user_email)
         if user_profile:
@@ -149,6 +152,7 @@ def set_registration_token(user_email, registration_token):
 # ==========================================================================================
 @frappe.whitelist()
 def check_registration_token(user_email, registration_token):    
+    require_self(user_email)
     old_token = get_registration_token(user_email)
     if old_token != registration_token:
         return {"results" : [{"status" : 0}]}
@@ -163,6 +167,7 @@ def get_registration_token(user_email):
 # ==========================================================================================
 @frappe.whitelist()
 def set_platform(user_email, platform): 
+    require_self(user_email)
     user_profile = get_profile_id(user_email)
     if user_profile:
         frappe.db.set_value("ClefinCode Chat Profile" , user_profile , "platform" , platform)
@@ -231,20 +236,8 @@ def get_user_type():
             return "system_user"
 # ==========================================================================================
 def validate_token(token):
-    profile_details = None
-    if not frappe.db.exists("ClefinCode Chat Profile", {"token": token}):         
-        return
-    
-    profile = frappe.get_doc("ClefinCode Chat Profile", {"token": token})
+    return guest_channel_for_token(token)
 
-    channel = frappe.db.get_value('ClefinCode Chat Channel', {'chat_profile': profile.name}, ['name'])
-    if not channel:
-        return
-
-    profile_details = {
-        'channel': channel,
-    }
-    return profile_details
 # ==========================================================================================
 def get_chat_settings():
     chat_settings = frappe.get_doc('ClefinCode Chat Settings')    
@@ -274,10 +267,11 @@ def get_chat_settings():
 # ==========================================================================================
 @frappe.whitelist()
 def calculate_unread_messages(user):
+    require_self(user)
     unread_messages = 0
     unread_rooms = []
     
-    results = frappe.db.sql(f"""
+    results = frappe.db.sql("""
     SELECT 
     ChatChannel.name AS room,
     NULL AS parent_channel,
@@ -285,7 +279,7 @@ def calculate_unread_messages(user):
     type
 
     FROM `tabClefinCode Chat Channel` AS ChatChannel 
-    INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser  ON ChatChannelUser.parent = ChatChannel.name AND ChatChannelUser.user = '{user}'
+    INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser  ON ChatChannelUser.parent = ChatChannel.name AND ChatChannelUser.user = %s
     WHERE type = 'Guest'
 
     UNION ALL 
@@ -297,7 +291,7 @@ def calculate_unread_messages(user):
     type
 
     FROM `tabClefinCode Chat Channel` AS ChatChannel 
-    INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser  ON ChatChannelUser.parent = ChatChannel.name AND ChatChannelUser.user = '{user}'
+    INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser  ON ChatChannelUser.parent = ChatChannel.name AND ChatChannelUser.user = %s
     WHERE type = 'Group'
 
     UNION ALL    
@@ -309,8 +303,8 @@ def calculate_unread_messages(user):
     type
 
     FROM `tabClefinCode Chat Channel` AS ChatChannel
-    INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser  ON ChatChannelUser.parent = ChatChannel.name AND ChatChannelUser.user = '{user}'
-    INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser2  ON ChatChannelUser2.parent = ChatChannel.name AND ChatChannelUser2.user <> '{user}'
+    INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser  ON ChatChannelUser.parent = ChatChannel.name AND ChatChannelUser.user = %s
+    INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser2  ON ChatChannelUser2.parent = ChatChannel.name AND ChatChannelUser2.user <> %s
     AND type = 'Direct' AND is_parent = 1
     
 
@@ -324,10 +318,10 @@ def calculate_unread_messages(user):
 
     FROM `tabClefinCode Chat Channel` AS ChatChannel  INNER JOIN `tabClefinCode Chat Channel Contributor` AS ChatChannelContributor On
     ChatChannelContributor.parent = ChatChannel.name
-    AND is_parent = 1 AND ChatChannelContributor.user = '{user}'
+    AND is_parent = 1 AND ChatChannelContributor.user = %s
     GROUP BY ChatChannelContributor.user , ChatChannel.name   
 
-        """ , as_dict = True)
+        """, (user, user, user, user, user,) , as_dict = True)
     
     if results:
         for room in results:
@@ -400,12 +394,12 @@ def create_group(selected_contacts_list , user , creation_date = None):
 @frappe.whitelist()
 def create_sub_channel(new_contributors , parent_channel , user , user_email , creation_date = None , last_active_sub_channel = None , user_to_remove = None , empty_contributor_list = 0):
     creation_date = datetime.datetime.utcnow()
-    frappe.db.sql(f"""UPDATE `tabClefinCode Chat Channel` SET chat_status = 'Closed' WHERE `name` = '{get_last_sub_channel(parent_channel)}'""")
+    frappe.db.sql("""UPDATE `tabClefinCode Chat Channel` SET chat_status = 'Closed' WHERE `name` = %s""", (get_last_sub_channel(parent_channel),))
     parent_channel_doc = frappe.get_doc("ClefinCode Chat Channel" , parent_channel)
     chat_topic = frappe.get_all("ClefinCode Chat Topic" , "name" , {"chat_channel":parent_channel, "topic_status" : "Open"})
     if empty_contributor_list == "1":
         disable_contributor(parent_channel_doc , user_to_remove)
-        frappe.db.sql(f"""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = '{last_active_sub_channel}' AND user = '{user_to_remove}'""")
+        frappe.db.sql("""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = %s AND user = %s""", (last_active_sub_channel, user_to_remove,))
         frappe.db.commit()
         results = {
             "parent_channel" : parent_channel,
@@ -426,7 +420,7 @@ def create_sub_channel(new_contributors , parent_channel , user , user_email , c
         if user_to_remove:  
             res = {'parent_channel' : parent_channel, "sub_channel" : "" , "realtime_type" : "create_sub_channel" , "target_user" : user_to_remove, "chat_topic": chat_topic[0].name if chat_topic else None} 
             disable_contributor(parent_channel_doc , user_to_remove)         
-            frappe.db.sql(f"""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = '{last_active_sub_channel}' AND user = '{user_to_remove}'""")            
+            frappe.db.sql("""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = %s AND user = %s""", (last_active_sub_channel, user_to_remove,))
             # frappe.publish_realtime(event= "receive_message", message= res, user= user_to_remove)
             frappe.publish_realtime(event= last_active_sub_channel, message={'parent_channel' : parent_channel, "sub_channel" : "" , "realtime_type" : "create_sub_channel"}, user= user_to_remove)
             notification_title = get_room_name(parent_channel, "Contributor")
@@ -504,11 +498,11 @@ def create_sub_channel(new_contributors , parent_channel , user , user_email , c
 @frappe.whitelist()
 def leave_contributor(parent_channel , user , creation_date = None , last_active_sub_channel = None , user_to_remove = None , empty_contributor_list = 0):
     creation_date = datetime.datetime.utcnow()
-    frappe.db.sql(f"""UPDATE `tabClefinCode Chat Channel` SET chat_status = 'Closed' WHERE `name` = '{get_last_sub_channel(parent_channel)}'""")
+    frappe.db.sql("""UPDATE `tabClefinCode Chat Channel` SET chat_status = 'Closed' WHERE `name` = %s""", (get_last_sub_channel(parent_channel),))
     parent_channel_doc = frappe.get_doc("ClefinCode Chat Channel" , parent_channel)
     if empty_contributor_list == "1":
         disable_contributor(parent_channel_doc , user_to_remove)
-        frappe.db.sql(f"""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = '{last_active_sub_channel}' AND user = '{user_to_remove}'""")
+        frappe.db.sql("""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = %s AND user = %s""", (last_active_sub_channel, user_to_remove,))
         frappe.db.commit()
         results = {
             "parent_channel" : parent_channel,
@@ -527,7 +521,7 @@ def leave_contributor(parent_channel , user , creation_date = None , last_active
     else:    
         res = {'parent_channel' : parent_channel, "sub_channel" : "" , "realtime_type" : "create_sub_channel" , "target_user" : user_to_remove}
         disable_contributor(parent_channel_doc , user_to_remove)         
-        frappe.db.sql(f"""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = '{last_active_sub_channel}' AND user = '{user_to_remove}'""")            
+        frappe.db.sql("""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = %s AND user = %s""", (last_active_sub_channel, user_to_remove,))
         # frappe.publish_realtime(event="receive_message", message= res, user= user_to_remove)
         frappe.publish_realtime(event=last_active_sub_channel, message={'parent_channel' : parent_channel, "sub_channel" : "" , "realtime_type" : "create_sub_channel"}, user= user_to_remove)
         send_notification(user_to_remove , res, "create_sub_channel")
@@ -583,6 +577,7 @@ def leave_contributor(parent_channel , user , creation_date = None , last_active
 @frappe.whitelist()
 def get_channels_list(user_email, limit=10, offset=0):
     # Using parameterized queries to prevent SQL injection and improve performance
+    require_self(user_email)
     user_email_param = frappe.db.escape(user_email)
 
     results = frappe.db.sql(
@@ -724,71 +719,71 @@ def get_channels_list(user_email, limit=10, offset=0):
 
 # ==========================================================================================
 def get_last_sub_channel(room):    
-    last_sub_channel = frappe.db.sql(f"""
+    last_sub_channel = frappe.db.sql("""
     SELECT name
     FROM `tabClefinCode Chat Channel`
-    WHERE parent_channel = '{room}'
+    WHERE parent_channel = %s
     ORDER BY creation_date DESC
     LIMIT 1
-    """ , as_dict = True)
+    """, (room,) , as_dict = True)
     return last_sub_channel[0].name if len(last_sub_channel) == 1 else ""
 # ==========================================================================================
 def get_last_sub_channel_for_user(parent_channel , user_email):
-    last_sub_channel = frappe.db.sql(f"""
+    last_sub_channel = frappe.db.sql("""
     SELECT ChatChannel.name
     FROM `tabClefinCode Chat Channel` AS ChatChannel INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser ON
     ChatChannelUser.parent = ChatChannel.name
-    WHERE ChatChannelUser.user = '{user_email}' 
-    AND parent_channel = '{parent_channel}'
+    WHERE ChatChannelUser.user = %s
+    AND parent_channel = %s
     ORDER BY ChatChannel.modified DESC
     LIMIT 1
-    """ , as_dict = True)
+    """, (user_email, parent_channel,) , as_dict = True)
     if not last_sub_channel:
         return ''
 
-    last_sub_channel_message = frappe.db.sql(f"""
+    last_sub_channel_message = frappe.db.sql("""
     SELECT name , content , send_date , modified , message_type , sender_email
     FROM `tabClefinCode Chat Message`
-    WHERE sub_channel = '{last_sub_channel[0].name}'
-    AND chat_channel = '{parent_channel}'
+    WHERE sub_channel = %s
+    AND chat_channel = %s
     AND (only_receive_by IS NULL OR only_receive_by = '') 
     
     UNION
 
     SELECT name , content , send_date , modified , message_type , sender_email
     FROM `tabClefinCode Chat Message`
-    WHERE sub_channel = '{last_sub_channel[0].name}'
-    AND chat_channel = '{parent_channel}'
-    AND only_receive_by = '{user_email}'
+    WHERE sub_channel = %s
+    AND chat_channel = %s
+    AND only_receive_by = %s
 
     ORDER BY modified DESC
     LIMIT 1
-    """ , as_dict = True)   
+    """, (last_sub_channel[0].name, parent_channel, last_sub_channel[0].name, parent_channel, user_email,) , as_dict = True)
     
     return last_sub_channel_message[0] if last_sub_channel_message else ''
 # ==========================================================================================
 @frappe.whitelist()
 def get_last_active_sub_channel(room):    
-    sub_channel = frappe.db.sql(f"""
+    sub_channel = frappe.db.sql("""
     SELECT name
     FROM `tabClefinCode Chat Channel` AS ChatChannel
-    WHERE parent_channel = '{room}'
+    WHERE parent_channel = %s
     AND chat_status = 'Open'
     ORDER BY creation_date DESC
     LIMIT 1
-    """ , as_dict = True)
+    """, (room,) , as_dict = True)
     return {"results" : [{"last_active_sub_channel" : sub_channel[0].name if len(sub_channel) == 1 else ""}]}
 # ==========================================================================================
 def get_last_closed_sub_channel_for_contributor(user , parent_channel):
-    sub_channel = frappe.db.sql(f"""
+    sub_channel = frappe.db.sql("""
     SELECT ChatChannel.name
     FROM `tabClefinCode Chat Channel` AS ChatChannel 
         INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser ON ChatChannelUser.parent = ChatChannel.name 
-    AND ChatChannel.parent_channel = '{parent_channel}' AND ChatChannel.chat_status = 'Closed'
-    WHERE ChatChannelUser.user = '{user}' AND ChatChannelUser.active = 0
+    AND ChatChannel.parent_channel = %s AND ChatChannel.chat_status = 'Closed'
+    WHERE ChatChannelUser.user = %s AND ChatChannelUser.active = 0
     ORDER BY ChatChannel.modified_date DESC
     LIMIT 1
-    """ , as_dict = True)
+    """, (parent_channel, user,) , as_dict = True)
 
     if sub_channel:
         return sub_channel[0].name
@@ -796,13 +791,13 @@ def get_last_closed_sub_channel_for_contributor(user , parent_channel):
 @frappe.whitelist()
 def get_all_sub_channels_for_contributor(parent_channel , user_email):
     results = []
-    sub_channels = frappe.db.sql(f"""
+    sub_channels = frappe.db.sql("""
     SELECT ChatChannel.name
     FROM `tabClefinCode Chat Channel` AS ChatChannel INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser ON
     ChatChannelUser.parent = ChatChannel.name
-    WHERE ChatChannelUser.user = '{user_email}' 
-    AND parent_channel = '{parent_channel}'
-    """ , as_dict = True)
+    WHERE ChatChannelUser.user = %s
+    AND parent_channel = %s
+    """, (user_email, parent_channel,) , as_dict = True)
     if sub_channels:
         for c in sub_channels:
             results.append(c.name)
@@ -813,6 +808,12 @@ def get_all_sub_channels_for_contributor(parent_channel , user_email):
 #############################################################################################
 @frappe.whitelist()
 def send(content, user, room , email, send_date = None , is_first_message = 0, attachment = None , sub_channel = None , is_link = None , is_media = None , is_document = None, is_voice_clip = None , file_id = None , message_type = "" , message_template_type= "", only_receive_by = None , id_message_local_from_app = None, chat_topic = None, is_screenshot = 0):
+    user = require_send_access(email, room, sub_channel, chat_topic)
+    require_upload_access(file_id, attachment)
+    return _send_internal(content=content, user=user, room=room, email=email, send_date=send_date, is_first_message=is_first_message, attachment=attachment, sub_channel=sub_channel, is_link=is_link, is_media=is_media, is_document=is_document, is_voice_clip=is_voice_clip, file_id=file_id, message_type=message_type, message_template_type=message_template_type, only_receive_by=only_receive_by, id_message_local_from_app=id_message_local_from_app, chat_topic=chat_topic, is_screenshot=is_screenshot)
+
+
+def _send_internal(content, user, room , email, send_date = None , is_first_message = 0, attachment = None , sub_channel = None , is_link = None , is_media = None , is_document = None, is_voice_clip = None , file_id = None , message_type = "" , message_template_type= "", only_receive_by = None , id_message_local_from_app = None, chat_topic = None, is_screenshot = 0):
     try:
         from packaging import version
         # Get current Frappe version
@@ -961,7 +962,7 @@ def send(content, user, room , email, send_date = None , is_first_message = 0, a
             results["room"] = room        
             if channel_doc.chat_profile.startswith("Guest"):
                 results["send_date"] = convert_utc_to_user_timezone(send_date, get_time_zone())
-                frappe.publish_realtime(event=room, message=results , room = guest_room_name)
+                frappe.publish_realtime(event=room, message={"realtime_type": "portal_refresh"}, room=guest_room_name)
                 for member in channel_doc.members:
                     if share_everyone == 0: share_doctype("ClefinCode Chat Message", new_message.name, member.user)
                     results["room"] = room
@@ -1036,16 +1037,18 @@ def send(content, user, room , email, send_date = None , is_first_message = 0, a
 # ==========================================================================================
 @frappe.whitelist()
 def get_messages(room , user_email , room_type , chat_topic = None, remove_date = None , limit = 10 , offset = 0):
+    require_self(user_email)
+    remove_date = limit_room_read(room, room_type, chat_topic, remove_date)
     condition = ""
     if chat_topic:
-        condition = f"chat_topic = '{chat_topic}'"
+        condition = f"chat_topic = {frappe.db.escape(str(chat_topic), percent=False)}"
     
     if room_type != "Topic":
         if room_type != "Contributor":
-            condition = f"chat_channel = '{room}'"
+            condition = f"chat_channel = {frappe.db.escape(str(room), percent=False)}"
             if room_type == "Group":
                 if remove_date and remove_date != "":
-                    condition += f" AND send_date <='{remove_date}'"            
+                    condition += f" AND send_date <={frappe.db.escape(str(remove_date), percent=False)}"
         else: 
             sub_channels = json.loads(room)
             sub_channels_list = []
@@ -1065,10 +1068,10 @@ def get_messages(room , user_email , room_type , chat_topic = None, remove_date 
 
     SELECT content , send_date , sender_email , sender , name AS message_name , is_media , is_document , is_voice_clip , file_id  , message_type, message_template_type , only_receive_by
     FROM `tabClefinCode Chat Message`
-    WHERE {condition} AND only_receive_by = '{user_email}'
+    WHERE {condition} AND only_receive_by = {frappe.db.escape(str(user_email), percent=False)}
     
     ORDER BY send_date DESC 
-    LIMIT {limit} OFFSET {offset}
+    LIMIT {int(limit)} OFFSET {int(offset)}
     """ , as_dict = True)
     for message in results:
         message.utc_message_date = message.send_date
@@ -1080,14 +1083,16 @@ def get_messages(room , user_email , room_type , chat_topic = None, remove_date 
 @frappe.whitelist()
 def get_messages_latest(room , user_email , room_type, remove_date = None , lastmessagedate = None):
     """This API provides a solution for iOS devices to view new messages through notifications while using another app."""
-    condition = ""
+    require_self(user_email)
+    remove_date = limit_room_read(room, room_type, None, remove_date)
+    condition = "1=0"
     
     if room_type != "Topic":
         if room_type != "Contributor":
-            condition = f"chat_channel = '{room}'"
+            condition = f"chat_channel = {frappe.db.escape(str(room), percent=False)}"
             if room_type == "Group":
                 if remove_date and remove_date != "":
-                    condition += f" AND send_date <='{remove_date}'"            
+                    condition += f" AND send_date <={frappe.db.escape(str(remove_date), percent=False)}"
         else: 
             sub_channels = json.loads(room)
             sub_channels_list = []
@@ -1097,7 +1102,7 @@ def get_messages_latest(room , user_email , room_type, remove_date = None , last
             condition = f"sub_channel IN ({sub_channels_str})"
     
     if lastmessagedate and lastmessagedate != "":
-        condition += f" AND send_date >'{lastmessagedate}'"
+        condition += f" AND send_date >{frappe.db.escape(str(lastmessagedate), percent=False)}"
     
 
     results = frappe.db.sql(f"""
@@ -1109,7 +1114,7 @@ def get_messages_latest(room , user_email , room_type, remove_date = None , last
 
     SELECT content , send_date , sender_email , sender , name AS message_name , is_media , is_document , is_voice_clip , file_id  , message_type, message_template_type , only_receive_by
     FROM `tabClefinCode Chat Message`
-    WHERE {condition} AND only_receive_by = '{user_email}'
+    WHERE {condition} AND only_receive_by = {frappe.db.escape(str(user_email), percent=False)}
     
     ORDER BY send_date DESC 
 
@@ -1125,6 +1130,7 @@ def get_messages_latest(room , user_email , room_type, remove_date = None , last
 @frappe.whitelist()
 def get_latest_channels_updates(user_email, last_message_date):
     """This API provides a solution for iOS devices to view new messages through notifications while using another app."""
+    require_self(user_email)
     
     def ensure_quoted(value):
         if isinstance(value, str):
@@ -1281,26 +1287,27 @@ def get_latest_channels_updates(user_email, last_message_date):
 # ==========================================================================================
 @frappe.whitelist()
 def mark_messsages_as_read(user , channel = None, parent_channel = None):
+    require_self(user)
     if channel:
         last_message_number = frappe.db.get_value("ClefinCode Chat Channel" , channel , "last_message_number")
-        frappe.db.sql(f"""
+        frappe.db.sql("""
         UPDATE `tabClefinCode Chat Channel User`
-        SET last_message_read = {last_message_number} , unread_messages = 0 
-        WHERE user = '{user}' AND parent = '{channel}'""")
+        SET last_message_read = %s , unread_messages = 0
+        WHERE user = %s AND parent = %s""", (last_message_number, user, channel,))
 
     if parent_channel:
-        sub_channels = frappe.db.sql(f"""SELECT ChatChannel.name , last_message_number 
+        sub_channels = frappe.db.sql("""SELECT ChatChannel.name , last_message_number
         FROM `tabClefinCode Chat Channel` AS ChatChannel INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser
-        WHERE parent_channel = '{parent_channel}'
-        AND ChatChannelUser.user = '{user}'
+        WHERE parent_channel = %s
+        AND ChatChannelUser.user = %s
         ORDER BY modified_date DESC
-        """ , as_dict = True)
+        """, (parent_channel, user,) , as_dict = True)
 
         for c in sub_channels:
-            frappe.db.sql(f"""
+            frappe.db.sql("""
             UPDATE `tabClefinCode Chat Channel User`
-            SET last_message_read = {c.last_message_number} , unread_messages = 0
-            WHERE user = '{user}' AND parent = '{c.name}'""")
+            SET last_message_read = %s , unread_messages = 0
+            WHERE user = %s AND parent = %s""", (c.last_message_number, user, c.name,))
 # ==========================================================================================
 @frappe.whitelist()
 def update_sub_channel_for_last_message(user , user_email , mentioned_users_emails , last_chat_space_message , last_active_sub_channel , content , chat_room , old_sub_channel = None):
@@ -1383,20 +1390,20 @@ def get_last_message_type(room_type, user_email , channel, remove_date = None):
     else:
         condition = ''
         if remove_date:
-            condition = f" AND send_date <= '{remove_date}'"
+            condition = f" AND send_date <= {frappe.db.escape(str(remove_date), percent=False)}"
         
         last_message = frappe.db.sql(f"""
         SELECT name , send_date
         FROM `tabClefinCode Chat Message`
-        WHERE chat_channel = '{channel}' {condition}
+        WHERE chat_channel = {frappe.db.escape(str(channel), percent=False)} {condition}
         AND (only_receive_by IS NULL OR only_receive_by = '')
 
         UNION
 
         SELECT name , send_date
         FROM `tabClefinCode Chat Message`
-        WHERE chat_channel = '{channel}' {condition}
-        AND only_receive_by = '{user_email}' 
+        WHERE chat_channel = {frappe.db.escape(str(channel), percent=False)} {condition}
+        AND only_receive_by = {frappe.db.escape(str(user_email), percent=False)}
 
         ORDER BY send_date DESC
         LIMIT 1
@@ -1735,12 +1742,13 @@ def get_room_in_common(email1,email2):
 # ==========================================================================================  
 @frappe.whitelist()
 def get_chat_links(channel , remove_date = None):
+    remove_date = limit_media_read(channel, remove_date)
     is_parent = frappe.db.get_value("ClefinCode Chat Channel" , channel , "is_parent")    
     condition = ""
     if is_parent == 1:
-        condition = f"chat_channel = '{channel}'"
+        condition = f"chat_channel = {frappe.db.escape(str(channel), percent=False)}"
         if remove_date:
-            condition+= f" AND send_date <= '{remove_date}'"                
+            condition+= f" AND send_date <= {frappe.db.escape(str(remove_date), percent=False)}"
     else:
         sub_channels = json.loads(channel)
         sub_channels_list = []
@@ -1753,6 +1761,7 @@ def get_chat_links(channel , remove_date = None):
     SELECT content , send_date , sender_email , sender , name AS message_name , is_media , is_document , is_voice_clip , file_id  , message_type, message_template_type
     FROM `tabClefinCode Chat Message`
     WHERE {condition} And is_link = 1
+    AND (only_receive_by IS NULL OR only_receive_by = '' OR only_receive_by = {frappe.db.escape(frappe.session.user, percent=False)})
 
     ORDER BY send_date DESC 
     """ , as_dict = True)
@@ -1764,12 +1773,13 @@ def get_chat_links(channel , remove_date = None):
 # ========================================================================================== 
 @frappe.whitelist()
 def get_chat_media(channel , remove_date = None):
+    remove_date = limit_media_read(channel, remove_date)
     is_parent = frappe.db.get_value("ClefinCode Chat Channel" , channel , "is_parent")    
     condition = ""
     if is_parent == 1:
-        condition = f"chat_channel = '{channel}'"
+        condition = f"chat_channel = {frappe.db.escape(str(channel), percent=False)}"
         if remove_date:
-            condition+= f" AND send_date <= '{remove_date}'"                
+            condition+= f" AND send_date <= {frappe.db.escape(str(remove_date), percent=False)}"
     else:
         sub_channels = json.loads(channel)
         sub_channels_list = []
@@ -1782,6 +1792,7 @@ def get_chat_media(channel , remove_date = None):
     SELECT content , send_date , sender_email , sender , name AS message_name , is_media , is_document , is_voice_clip , file_id  , message_type, message_template_type
     FROM `tabClefinCode Chat Message`
     WHERE {condition} And is_media = 1
+    AND (only_receive_by IS NULL OR only_receive_by = '' OR only_receive_by = {frappe.db.escape(frappe.session.user, percent=False)})
 
     ORDER BY send_date DESC 
     """ , as_dict = True)
@@ -1792,12 +1803,15 @@ def get_chat_media(channel , remove_date = None):
 # ==========================================================================================
 @frappe.whitelist()
 def get_chat_docs(channel , remove_date = None):
+    if channel in (None, "", "null"):
+        return {"results": [{"results": []}]}
+    remove_date = limit_media_read(channel, remove_date)
     is_parent = frappe.db.get_value("ClefinCode Chat Channel" , channel , "is_parent")    
     condition = ""
     if is_parent == 1:
-        condition = f"chat_channel = '{channel}'"
+        condition = f"chat_channel = {frappe.db.escape(str(channel), percent=False)}"
         if remove_date:
-            condition+= f" AND send_date <= '{remove_date}'"                
+            condition+= f" AND send_date <= {frappe.db.escape(str(remove_date), percent=False)}"
     else:
         sub_channels = json.loads(channel)
         sub_channels_list = []
@@ -1810,6 +1824,7 @@ def get_chat_docs(channel , remove_date = None):
     SELECT content , send_date , sender_email , sender , name AS message_name , is_media , is_document , is_voice_clip , file_id  , message_type, message_template_type
     FROM `tabClefinCode Chat Message`
     WHERE {condition} And is_document = 1
+    AND (only_receive_by IS NULL OR only_receive_by = '' OR only_receive_by = {frappe.db.escape(frappe.session.user, percent=False)})
 
     ORDER BY send_date DESC 
     """ , as_dict = True)
@@ -2029,12 +2044,12 @@ def check_if_user_has_permission_to_file(message_name):
 def get_topic_info(chat_channel):
     chat_topic = frappe.get_all("ClefinCode Chat Topic" , ["name" , "subject" , "is_private"] , {"chat_channel":chat_channel , "topic_status" : "Open"})
     if chat_topic:
-        reference_doctypes = frappe.db.sql(f"""
+        reference_doctypes = frappe.db.sql("""
         SELECT doctype_link AS doctype , docname
         FROM `tabClefinCode Chat Topic Reference`
-        WHERE parent = '{chat_topic[0].name}' AND active = 1
+        WHERE parent = %s AND active = 1
         ORDER BY idx
-        """ , as_dict = True)
+        """, (chat_topic[0].name,) , as_dict = True)
         if reference_doctypes:    
             return {"results" : [{"chat_topic" : chat_topic[0].name , "reference_doctypes" : reference_doctypes, "chat_topic_subject" : chat_topic[0].subject , "chat_topic_status": "private" if chat_topic[0].is_private == 1 else "public"}]}
         else:        
@@ -2045,12 +2060,12 @@ def get_topic_info(chat_channel):
 @frappe.whitelist()
 def get_references_doctypes(chat_topic):
     """ for mobile app """
-    reference_doctypes = frappe.db.sql(f"""
+    reference_doctypes = frappe.db.sql("""
     SELECT doctype_link AS doctype , docname
     FROM `tabClefinCode Chat Topic Reference`
-    WHERE parent = '{chat_topic}' AND active = 1
+    WHERE parent = %s AND active = 1
     ORDER BY idx
-    """ , as_dict = True)
+    """, (chat_topic,) , as_dict = True)
     
     return {"results" : [{"reference_doctypes" : reference_doctypes , "chat_topic_subject" : frappe.db.get_value("ClefinCode Chat Topic" , chat_topic, "subject") , "chat_topic_status" : frappe.db.get_value("ClefinCode Chat Topic" , chat_topic, "is_private")}]}
 # ==========================================================================================
@@ -2283,12 +2298,12 @@ def check_if_user_send_request(user_email, chat_topic):
 @frappe.whitelist()
 def get_topic_contributors(chat_topic):
     chat_topic_contributors_list = []
-    sub_channels = frappe.db.sql(f"""
+    sub_channels = frappe.db.sql("""
     SELECT sub_channel
     FROM `tabClefinCode Chat Message`
-    WHERE chat_topic ='{chat_topic}' AND sub_channel <> ''
+    WHERE chat_topic =%s AND sub_channel <> ''
     GROUP BY sub_channel
-    """ , as_dict = True)
+    """, (chat_topic,) , as_dict = True)
     for c in sub_channels:
         for member in frappe.get_doc("ClefinCode Chat Channel" , c.sub_channel).members:
             if chat_topic_contributors_list:
@@ -2347,11 +2362,11 @@ def approve_access_request(sender ,reciever, chat_topic , notification_log, chat
 # ==========================================================================================
 @frappe.whitelist()
 def get_topic_messages(chat_topic):
-    topic_messages = frappe.db.sql(f"""
+    topic_messages = frappe.db.sql("""
     SELECT name
     FROM `tabClefinCode Chat Message`
-    WHERE chat_topic = '{chat_topic}'   
-    """ , as_dict = True)
+    WHERE chat_topic = %s
+    """, (chat_topic,) , as_dict = True)
 
     return topic_messages            
 # ==========================================================================================
@@ -2473,51 +2488,51 @@ def get_chat_profile_first_name(chat_profile):
     return frappe.db.get_value("ClefinCode Chat Profile", chat_profile , "full_name").split(' ')[0]
 # ==========================================================================================
 def get_contact_first_name(contact):
-    first_name = frappe.db.sql(f"""
+    first_name = frappe.db.sql("""
         SELECT ChatProfile.full_name
         FROM `tabClefinCode Chat Profile` AS ChatProfile, `tabClefinCode Chat Profile Contact Details` AS ContactDetails
-        WHERE ContactDetails.parent = ChatProfile.name AND ChatProfile.is_support <> 1 AND ContactDetails.contact_info = '{contact}'
-        """ , as_dict = True)
+        WHERE ContactDetails.parent = ChatProfile.name AND ChatProfile.is_support <> 1 AND ContactDetails.contact_info = %s
+        """, (contact,) , as_dict = True)
     if first_name:
         return first_name[0].full_name.split(' ')[0]
 
 # ==========================================================================================
 def get_contact_full_name(contact): 
-    full_name = frappe.db.sql(f"""
+    full_name = frappe.db.sql("""
         SELECT ChatProfile.full_name
         FROM `tabClefinCode Chat Profile` AS ChatProfile, `tabClefinCode Chat Profile Contact Details` AS ContactDetails
-        WHERE ContactDetails.parent = ChatProfile.name AND ChatProfile.is_support <> 1 AND ContactDetails.contact_info = '{contact}'
-        """ , as_dict = True)
+        WHERE ContactDetails.parent = ChatProfile.name AND ChatProfile.is_support <> 1 AND ContactDetails.contact_info = %s
+        """, (contact,) , as_dict = True)
     if full_name:
         return full_name[0].full_name
 # ==========================================================================================
 def get_profile_id(user_email):
-    user_profile = frappe.db.sql(f"""
+    user_profile = frappe.db.sql("""
     SELECT DISTINCT parent 
     FROM `tabClefinCode Chat Profile Contact Details` AS ContactDetails INNER JOIN `tabClefinCode Chat Profile` AS ERPNextChatProfile 
     ON ERPNextChatProfile.name = ContactDetails.parent AND ERPNextChatProfile.is_support <> 1
-    WHERE contact_info = '{user_email}'
-    """ , as_dict = True)
+    WHERE contact_info = %s
+    """, (user_email,) , as_dict = True)
     if user_profile:
         return user_profile[0].parent
 # ==========================================================================================
 @frappe.whitelist()
 def get_profile_full_name(user_email):
-    full_name = frappe.db.sql(f"""
+    full_name = frappe.db.sql("""
     SELECT DISTINCT ERPNextChatProfile.full_name
     FROM `tabClefinCode Chat Profile` AS ERPNextChatProfile , `tabClefinCode Chat Profile Contact Details` AS ContactDetails
-    WHERE ERPNextChatProfile.name = ContactDetails.parent AND ERPNextChatProfile.is_support <> 1 AND ContactDetails.contact_info = '{user_email}'
-    """ , as_dict = True)
+    WHERE ERPNextChatProfile.name = ContactDetails.parent AND ERPNextChatProfile.is_support <> 1 AND ContactDetails.contact_info = %s
+    """, (user_email,) , as_dict = True)
     if full_name:
         return full_name[0].full_name
 # ========================================================================================== 
 def get_support_profile_id(user_email):
-    user_profile = frappe.db.sql(f"""
+    user_profile = frappe.db.sql("""
     SELECT DISTINCT parent 
     FROM `tabClefinCode Chat Profile Contact Details` AS ContactDetails INNER JOIN `tabClefinCode Chat Profile` AS ERPNextChatProfile 
     ON ERPNextChatProfile.name = ContactDetails.parent AND ERPNextChatProfile.is_support = 1
-    WHERE contact_info = '{user_email}'
-    """ , as_dict = True)
+    WHERE contact_info = %s
+    """, (user_email,) , as_dict = True)
     if user_profile:
         return user_profile[0].parent
 # ==========================================================================================
@@ -2537,18 +2552,21 @@ def get_last_active(contact_email, user_email):
 #############################################################################################
 @frappe.whitelist()
 def search_by_contents(query , room_name_list , user):
+    require_self(user)
+    for channel in json.loads(room_name_list):
+        require_member(channel)
     results = []
     for r in json.loads(room_name_list):
-        my_messages = frappe.db.sql(f"""
+        my_messages = frappe.db.sql("""
         SELECT  ChatChannelMessage.name AS message_name , ChatChannelMessage.content , ChatChannel.name , ChatChannel.modified , ChatChannel.last_message , ChatChannel.last_message_number , ChatChannel.channel_name , ChatChannel.type
         FROM `tabClefinCode Chat Message` AS ChatChannelMessage INNER JOIN `tabClefinCode Chat Channel` AS ChatChannel ON 
             ChatChannelMessage.chat_channel = ChatChannel.name 
-            AND ChatChannelMessage.content LIKE '%{query}%'
+            AND ChatChannelMessage.content LIKE %s
             AND ChatChannel.type = 'Direct'
-            AND ChatChannelMessage.chat_channel = '{r}'
+            AND ChatChannelMessage.chat_channel = %s
         
         ORDER BY ChatChannelMessage.modified DESC        
-        """ , as_dict = True)
+        """, ("%" + str(query) + "%", r,) , as_dict = True)
         for room in my_messages:
             if not room.channel_name or room.channel_name == "":
                 channel_doc = frappe.get_doc("ClefinCode Chat Channel" , room.name)
@@ -2560,10 +2578,10 @@ def search_by_contents(query , room_name_list , user):
             else:
                 room.room_name = room.channel_name
             
-            room.user_unread_messages = frappe.db.sql(f"""
+            room.user_unread_messages = frappe.db.sql("""
                 SELECT unread_messages
                 FROM `tabClefinCode Chat Channel User` 
-                WHERE parent='{room.name}' AND user ='{user}'""")[0][0]
+                WHERE parent=%s AND user =%s""", (room.name, user,))[0][0]
 
             room.last_message = room.content
             results.append(room)
@@ -2572,8 +2590,9 @@ def search_by_contents(query , room_name_list , user):
 # ==========================================================================================
 @frappe.whitelist()
 def search_in_rooms(user , query):
+    require_self(user)
     room_list = []     
-    rooms = frappe.db.sql(f"""
+    rooms = frappe.db.sql("""
     SELECT 
         ChatChannel.name, 
         ChatChannel.modified, 
@@ -2588,9 +2607,9 @@ def search_in_rooms(user , query):
         INNER JOIN `tabClefinCode Chat Channel` AS ChatChannel 
             ON ChatChannelUser.parent = ChatChannel.name 
 
-    WHERE ChatChannelUser.user = '{user}'    
+    WHERE ChatChannelUser.user = %s
     
-    """ , as_dict = True)
+    """, (user,) , as_dict = True)
     for room in rooms:       
         if not room.room_name or room.room_name == "":
             channel_doc = frappe.get_doc("ClefinCode Chat Channel" , room.name)
@@ -2634,15 +2653,16 @@ def search_in_rooms(user , query):
 # ==========================================================================================
 @frappe.whitelist()
 def search_in_message_content(user , query):    
-    my_messages = frappe.db.sql(f"""
+    require_self(user)
+    my_messages = frappe.db.sql("""
     SELECT ChatChannel.name , ChatChannel.modified , ChatChannel.last_message , ChatChannel.last_message_number , ChatChannel.channel_name , ChatChannel.type , ChatChannelMessage.name AS message_name , ChatChannelMessage.content
     FROM `tabClefinCode Chat Channel User` AS ChatChannelUser, `tabClefinCode Chat Channel` AS ChatChannel , `tabClefinCode Chat Message` AS ChatChannelMessage
     WHERE ChatChannelUser.parent = ChatChannel.name 
     AND ChatChannelMessage.chat_channel = ChatChannel.name
-    AND ChatChannelUser.user = '{user}'
-    AND ChatChannelMessage.content LIKE '%{query}%'
+    AND ChatChannelUser.user = %s
+    AND ChatChannelMessage.content LIKE %s
     ORDER BY ChatChannelMessage.modified DESC
-    """ , as_dict = True)
+    """, (user, "%" + str(query) + "%",) , as_dict = True)
     for room in my_messages:
         if not room.channel_name or room.channel_name == "":
             channel_doc = frappe.get_doc("ClefinCode Chat Channel" , room.name)
@@ -2658,10 +2678,10 @@ def search_in_message_content(user , query):
         else:
             room.room_name = room.channel_name
         
-        room.user_unread_messages = frappe.db.sql(f"""
+        room.user_unread_messages = frappe.db.sql("""
             SELECT unread_messages
             FROM `tabClefinCode Chat Channel User` 
-            WHERE parent='{room.name}' AND user ='{user}'""")[0][0]
+            WHERE parent=%s AND user =%s""", (room.name, user,))[0][0]
 
         room.last_message = room.content
         
@@ -2669,6 +2689,7 @@ def search_in_message_content(user , query):
 # ==========================================================================================
 @frappe.whitelist()
 def search_in_message_contents(channel , query, sub_channel = None):
+    require_member(channel) if not sub_channel else require_member(sub_channel)
     filters = {
     "content": ["like", f"%{query}%"],
     "chat_channel": channel
@@ -2894,22 +2915,22 @@ def convert_to_ogg(input_file):
 def get_whatsapp_numbers_for_sender(user_email):
     whatsapp_numbers_set = set()
     
-    personal_numbers = frappe.db.sql(f"""
+    personal_numbers = frappe.db.sql("""
     SELECT name AS number, type, `default`
     FROM `tabClefinCode WhatsApp Profile`
-    WHERE type = 'Personal' AND user = '{user_email}'    
-    """, as_dict=True)
+    WHERE type = 'Personal' AND user = %s
+    """, (user_email,), as_dict=True)
 
     if personal_numbers:
         for n in personal_numbers:
             whatsapp_numbers_set.add((n['number'], n['type'], n['default']))
 
-    support_numbers = frappe.db.sql(f"""
+    support_numbers = frappe.db.sql("""
     SELECT DISTINCT wp.name AS number, wp.type, users.`default`
     FROM `tabClefinCode WhatsApp Profile` AS wp 
     INNER JOIN `tabAuthorized Users` users ON users.parent = wp.name 
-    WHERE type = 'Support' AND users.user = '{user_email}'    
-    """, as_dict=True)
+    WHERE type = 'Support' AND users.user = %s
+    """, (user_email,), as_dict=True)
 
     if support_numbers:
         for n in support_numbers:
@@ -2942,8 +2963,8 @@ def get_whatsapp_channel(whatsapp_system_number, whatsapp_contact_number):
     SELECT ChatChannel.name
     FROM `tabClefinCode Chat Channel` AS ChatChannel 
     INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser ON ChatChannelUser.parent = ChatChannel.name
-    WHERE ChatChannelUser.user = '{whatsapp_contact_number}' 
-    AND platform_gateway = '{whatsapp_system_number}'
+    WHERE ChatChannelUser.user = {frappe.db.escape(str(whatsapp_contact_number), percent=False)}
+    AND platform_gateway = {frappe.db.escape(str(whatsapp_system_number), percent=False)}
     AND is_parent = 1
     AND is_removed = 0
     AND pending_messages = 0
@@ -2963,9 +2984,9 @@ def check_if_contact_has_whatsapp_chat(default_whatsapp_number, default_whatsapp
     SELECT ChatChannel.name
     FROM `tabClefinCode Chat Channel` AS ChatChannel 
     INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser ON ChatChannelUser.parent = ChatChannel.name
-    WHERE ChatChannelUser.user = '{contact}' 
-    AND platform_gateway = '{default_whatsapp_number}'
-    AND ChatChannelUser.platform = '{platform}'
+    WHERE ChatChannelUser.user = {frappe.db.escape(str(contact), percent=False)}
+    AND platform_gateway = {frappe.db.escape(str(default_whatsapp_number), percent=False)}
+    AND ChatChannelUser.platform = {frappe.db.escape(str(platform), percent=False)}
     AND is_parent = 1
     AND is_removed = 0
     {condition}     
@@ -2993,16 +3014,16 @@ def check_if_contact_has_whatsapp_chat(default_whatsapp_number, default_whatsapp
 @frappe.whitelist()
 def check_if_contact_has_chat(user_email , contact , platform):
     res = [{}]
-    results = frappe.db.sql(f"""
+    results = frappe.db.sql("""
     SELECT ChatChannel.name
     FROM `tabClefinCode Chat Channel` AS ChatChannel 
     INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser ON ChatChannelUser.parent = ChatChannel.name
-    WHERE ChatChannelUser.user IN ('{user_email}', '{contact}')
+    WHERE ChatChannelUser.user IN (%s, %s)
     AND type = 'Direct'
     AND is_parent = 1 
     GROUP BY ChatChannel.name
     HAVING COUNT(DISTINCT ChatChannelUser.user) = 2
-    """ , as_dict = True) 
+    """, (user_email, contact,) , as_dict = True)
     if not results:
         res[0]["user"] = get_profile_full_name(user_email)
         results = res
@@ -3012,23 +3033,23 @@ def check_if_contact_has_chat(user_email , contact , platform):
 # ==========================================================================================
 @frappe.whitelist()
 def check_if_contributor_active(channel , user_email):
-    members = frappe.db.sql(f"""
+    members = frappe.db.sql("""
     SELECT DISTINCT ChatChannelUser.active
     FROM `tabClefinCode Chat Channel` AS ChatChannel , `tabClefinCode Chat Channel User` AS ChatChannelUser
     WHERE ChatChannelUser.parent = ChatChannel.name 
-    AND ChatChannelUser.user = '{user_email}'  AND parent = '{channel}'
-    """ , as_dict = True)
+    AND ChatChannelUser.user = %s  AND parent = %s
+    """, (user_email, channel,) , as_dict = True)
     return {"results" : [{"active" : 1 if len(members) > 0 and members[0].active == 1 else 0}]}
 # ==========================================================================================
 @frappe.whitelist()
 def contributor_unread_messages(user_email , parent_channel):    
-    user_unread_messages = frappe.db.sql(f"""
+    user_unread_messages = frappe.db.sql("""
     SELECT  SUM( DISTINCT last_message_number - ChatChannelUser.last_message_read) AS user_unread_messages
     FROM `tabClefinCode Chat Channel` AS ChatChannel INNER JOIN `tabClefinCode Chat Channel User` AS ChatChannelUser ON
     ChatChannelUser.parent = ChatChannel.name 
-    WHERE parent_channel = '{parent_channel}'
-    AND ChatChannelUser.user = '{user_email}'
-    """ , as_dict = True)
+    WHERE parent_channel = %s
+    AND ChatChannelUser.user = %s
+    """, (parent_channel, user_email,) , as_dict = True)
     
     return user_unread_messages[0].user_unread_messages
 # ==========================================================================================  
@@ -3045,6 +3066,7 @@ def get_user_timezone(user_email):
 # ==========================================================================================
 @frappe.whitelist()
 def set_user_timezone(user_email , time_zone):  
+    require_self(user_email)
     frappe.db.set_value("User" , user_email , "time_zone" , time_zone)
 # ==========================================================================================
 def convert_utc_to_user_timezone(utc_time, user_timezone, formatted=None):
@@ -3360,7 +3382,7 @@ def are_members(room):
 #=======================================================================================================
 @frappe.whitelist()
 def disable_contributors( parent_channel , last_active_sub_channel = None , user_to_remove_list = None):
-    frappe.db.sql(f"""UPDATE `tabClefinCode Chat Channel` SET chat_status = 'Closed' WHERE `name` = '{get_last_sub_channel(parent_channel)}'""")
+    frappe.db.sql("""UPDATE `tabClefinCode Chat Channel` SET chat_status = 'Closed' WHERE `name` = %s""", (get_last_sub_channel(parent_channel),))
     parent_channel_doc = frappe.get_doc("ClefinCode Chat Channel" , parent_channel)
 
     user_to_remove_list_a =json.loads(user_to_remove_list)
@@ -3372,7 +3394,7 @@ def disable_contributors( parent_channel , last_active_sub_channel = None , user
                 c.active = 0
                 break
         parent_channel_doc.save(ignore_permissions=True)
-        frappe.db.sql(f"""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = '{last_active_sub_channel}' AND user = '{user_to_remove}'""")
+        frappe.db.sql("""UPDATE  `tabClefinCode Chat Channel User` SET active = 0 WHERE parent = %s AND user = %s""", (last_active_sub_channel, user_to_remove,))
         frappe.db.commit()
         parent_channel_doc.save(ignore_permissions=True)
     
